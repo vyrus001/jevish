@@ -49,6 +49,9 @@ pub struct Element {
     #[serde(default)]
     pub attributes: BTreeMap<String, String>,
     pub fingerprint: String,
+    /// Resolved link destination from the accessibility `url` property (links only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -121,6 +124,9 @@ pub struct Question {
     pub id: String,
     pub instruction: String,
     pub criteria: Vec<Criterion>,
+    /// Criterion ID -> link destination, only for candidates with role `link` and a URL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub link_urls: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -129,13 +135,46 @@ pub struct QuestionBundle {
     pub snapshot_id: String,
     pub user_instruction: String,
     pub questions: Vec<Question>,
+    /// URL of the snapshot document the target question was built from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Decision {
     pub question_id: String,
     pub choice: String,
+    #[serde(deserialize_with = "unique_probabilities")]
     pub probabilities: BTreeMap<String, f64>,
+}
+
+fn unique_probabilities<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, f64>, D::Error> {
+    struct Probabilities;
+    impl<'de> serde::de::Visitor<'de> for Probabilities {
+        type Value = BTreeMap<String, f64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a probability map with unique criterion IDs")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut probabilities = BTreeMap::new();
+            while let Some((id, probability)) = map.next_entry::<String, f64>()? {
+                if probabilities.insert(id, probability).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate probability criterion ID",
+                    ));
+                }
+            }
+            Ok(probabilities)
+        }
+    }
+    deserializer.deserialize_map(Probabilities)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

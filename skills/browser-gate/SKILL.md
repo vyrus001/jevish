@@ -18,6 +18,17 @@ jevish gate \
 
 Stop when the gate rejects malformed probabilities, unknown IDs, `none`, `ambiguous`, low probability, or a small winning margin. Ask the user or take a fresh scoped snapshot; never lower thresholds silently.
 
+For an invoking-model exploration handoff, use:
+
+```bash
+jevish explore-gate exploration.json --decisions decisions.json > plan.json
+```
+
+This validates the evidence-bound request ID and allowed targets before applying
+the normal probability `0.8` and margin `0.2` gates. It preserves model probabilities;
+never substitute `1.0` for a model's confidence. The request must remain harness-owned
+and unchanged. No plan means no execution.
+
 Execute through CDP or a browser-neutral process adapter:
 
 ```bash

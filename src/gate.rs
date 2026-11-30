@@ -212,6 +212,7 @@ mod tests {
             states: BTreeMap::new(),
             attributes: BTreeMap::new(),
             fingerprint: format!("fingerprint-{id}"),
+            url: None,
         }
     }
 

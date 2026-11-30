@@ -1,4 +1,4 @@
-use super::BrowserBackend;
+use super::{BrowserBackend, StageTiming};
 use crate::contracts::{
     ActionPlan, CONTRACT_VERSION, DocumentIdentity, ExecutionResult, Operation, RawNode,
     RawSnapshot,
@@ -6,7 +6,7 @@ use crate::contracts::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -91,9 +91,84 @@ fn verified_value(operation: Operation, expected: &str, output: Value) -> Result
     Ok(json!({"verified": true}))
 }
 
+/// How execute re-verifies the planned target's semantic fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Freshness {
+    /// Recompute the fingerprint from a partial accessibility tree around the
+    /// target; on any mismatch, missing data or error, fall back to `Full`.
+    #[default]
+    Targeted,
+    /// Always recapture and re-extract the full accessibility tree (upstream).
+    Full,
+    /// Diagnostic: run both checks; fail with FRESHNESS_DISAGREE if the targeted
+    /// check accepted but the full recapture did not. The full verdict decides.
+    Audit,
+}
+
+/// Outcome of comparing a target against a freshly extracted element set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetCheck {
+    Same,
+    Missing,
+    Changed,
+}
+
+pub fn check_target(
+    elements: &[crate::contracts::Element],
+    backend_node_id: i64,
+    fingerprint: &str,
+) -> TargetCheck {
+    match elements
+        .iter()
+        .find(|element| element.backend_node_id == Some(backend_node_id))
+    {
+        None => TargetCheck::Missing,
+        Some(element) if element.fingerprint == fingerprint => TargetCheck::Same,
+        Some(_) => TargetCheck::Changed,
+    }
+}
+
+/// Document freshness: URL, browsing-context ID and loader revision must all match.
+pub fn check_document(current: &DocumentIdentity, planned: &DocumentIdentity) -> Result<()> {
+    if current.context_id != planned.context_id
+        || current.revision != planned.revision
+        || current.url != planned.url
+    {
+        bail!("STALE_DOCUMENT: page identity changed after planning")
+    }
+    Ok(())
+}
+
+/// Visibility and enabled state observed on the live DOM node.
+pub fn check_interactable(identity: &Value) -> Result<()> {
+    if identity["visible"] != true || identity["enabled"] != true {
+        bail!("STALE_TARGET: target is hidden or disabled")
+    }
+    Ok(())
+}
+
+/// Fingerprint freshness. The targeted check may only *accept*; anything other
+/// than an exact match (including an error) defers to the full recapture, whose
+/// verdict is authoritative, exactly as upstream.
+pub fn verify_fingerprint(
+    targeted: Option<Result<TargetCheck>>,
+    full: impl FnOnce() -> Result<TargetCheck>,
+) -> Result<&'static str> {
+    if let Some(Ok(TargetCheck::Same)) = targeted {
+        return Ok("targeted");
+    }
+    match full()? {
+        TargetCheck::Same => Ok("full"),
+        TargetCheck::Missing => bail!("STALE_TARGET: target disappeared"),
+        TargetCheck::Changed => bail!("STALE_TARGET: target identity changed"),
+    }
+}
+
 pub struct CdpBackend {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
     next_id: u64,
+    freshness: Freshness,
+    timings: Vec<StageTiming>,
 }
 
 impl CdpBackend {
@@ -108,11 +183,137 @@ impl CdpBackend {
     pub fn connect(endpoint: &str) -> Result<Self> {
         let url = Url::parse(endpoint).context("CDP endpoint must be a ws:// or wss:// URL")?;
         let (socket, _) = connect(url.as_str()).context("failed to connect to CDP endpoint")?;
-        let mut backend = Self { socket, next_id: 1 };
+        let mut backend = Self {
+            socket,
+            next_id: 1,
+            freshness: Freshness::default(),
+            timings: Vec::new(),
+        };
         backend.call("Accessibility.enable", json!({}))?;
         backend.call("Page.enable", json!({}))?;
         backend.call("Runtime.enable", json!({}))?;
         Ok(backend)
+    }
+
+    pub fn with_freshness(mut self, freshness: Freshness) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    fn mark(&mut self, stage: &str, started: Instant) {
+        self.timings.push(StageTiming {
+            stage: stage.into(),
+            ms: started.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    fn parse_nodes(result: &Value) -> Result<Vec<RawNode>> {
+        Ok(result["nodes"]
+            .as_array()
+            .context("CDP returned no accessibility nodes")?
+            .iter()
+            .map(|node| {
+                let properties = node["properties"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                item["name"]
+                                    .as_str()
+                                    .map(|name| (name.to_owned(), item["value"].clone()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                RawNode {
+                    node_id: node["nodeId"].as_str().unwrap_or_default().into(),
+                    parent_id: node
+                        .get("parentId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    backend_node_id: node.get("backendDOMNodeId").and_then(Value::as_i64),
+                    ignored: node["ignored"].as_bool().unwrap_or(false),
+                    role: Self::scalar(node.get("role")),
+                    name: Self::scalar(node.get("name")),
+                    description: Self::scalar(node.get("description")),
+                    value: Self::scalar(node.get("value")),
+                    properties,
+                }
+            })
+            .collect())
+    }
+
+    /// Recompute the target's fingerprint from the partial accessibility tree
+    /// (node, ancestors, siblings, children) using the same extraction code.
+    fn targeted_check(
+        &mut self,
+        document: &DocumentIdentity,
+        backend_node_id: i64,
+        fingerprint: &str,
+    ) -> Result<TargetCheck> {
+        let result = self.call(
+            "Accessibility.getPartialAXTree",
+            json!({"backendNodeId": backend_node_id, "fetchRelatives": true}),
+        )?;
+        let raw = RawSnapshot {
+            contract: CONTRACT_VERSION.into(),
+            backend: "cdp-partial".into(),
+            snapshot_id: String::new(),
+            document: document.clone(),
+            captured_at_ms: 0,
+            nodes: Self::parse_nodes(&result)?,
+        };
+        let elements = crate::extraction::extract(&raw).elements;
+        Ok(check_target(&elements, backend_node_id, fingerprint))
+    }
+
+    /// Send one command (optionally on a flattened target session) without waiting.
+    fn send_raw(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut message = json!({"id": id, "method": method, "params": params});
+        if let Some(session) = session {
+            message["sessionId"] = json!(session);
+        }
+        self.socket
+            .send(Message::Text(message.to_string().into()))?;
+        Ok(id)
+    }
+
+    /// Collect responses for `ids` until all arrive or `deadline` passes. Missing IDs
+    /// are absent from the map; their late responses are skipped by later reads.
+    fn collect(&mut self, ids: &[u64], deadline: Instant) -> HashMap<u64, Value> {
+        let mut out = HashMap::new();
+        while out.len() < ids.len() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if self
+                .set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))))
+                .is_err()
+            {
+                break;
+            }
+            let message = match self.socket.read() {
+                Ok(message) => message,
+                Err(_) => break,
+            };
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if let Some(id) = value.get("id").and_then(Value::as_u64)
+                && ids.contains(&id)
+            {
+                out.insert(id, value);
+            }
+        }
+        let _ = self.set_read_timeout(None);
+        out
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -374,44 +575,199 @@ impl CdpBackend {
     }
 }
 
+/// Page facts read from a background tab. Untrusted; bounded sizes.
+const EXPLORE_SUMMARY: &str = r#"(()=>{const c=(s,n)=>(s||'').replace(/\s+/g,' ').trim().slice(0,n);
+const q=s=>[...document.querySelectorAll(s)].slice(0,8).map(e=>c(e.innerText||e.textContent,200)).filter(Boolean);
+const m=document.querySelector('meta[name="description"],meta[property="og:description"]');
+const main=document.querySelector('main,[role=main],article,#content')||document.body;
+const body=document.body?c(document.body.innerText,2000):'';
+return {rs:document.readyState,url:location.href,title:c(document.title,300),h1:q('h1'),h2:q('h2'),
+meta:m?c(m.getAttribute('content'),500):'',text:main?c(main.innerText,1500):'',
+blocked:/not able to serve your requests this quickly|too many requests|rate limit|verify you are human|checking your browser|unusual traffic|captcha/i.test(body)}})()"#;
+
 impl BrowserBackend for CdpBackend {
+    fn explore_pages(
+        &mut self,
+        urls: &[String],
+        page_timeout_ms: u64,
+    ) -> Result<Vec<crate::explore::PageSummary>> {
+        use crate::explore::PageSummary;
+        if !matches!(self.socket.get_ref(), MaybeTlsStream::Plain(_)) {
+            // Read deadlines are only enforceable on a plain loopback socket.
+            bail!("EXPLORE_UNSUPPORTED: exploration requires a plain ws:// CDP endpoint")
+        }
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(page_timeout_ms);
+        let hard_deadline = deadline + Duration::from_millis(1500);
+        let mut pages: Vec<PageSummary> = urls
+            .iter()
+            .map(|url| PageSummary {
+                requested: url.clone(),
+                status: "error".into(),
+                ..Default::default()
+            })
+            .collect();
+        // 1. Open blank background tabs and attach flattened sessions.
+        let create: Vec<u64> = urls
+            .iter()
+            .map(|_| {
+                self.send_raw(
+                    None,
+                    "Target.createTarget",
+                    json!({"url": "about:blank", "background": true}),
+                )
+            })
+            .collect::<Result<_>>()?;
+        let created = self.collect(&create, hard_deadline);
+        let targets: Vec<Option<String>> = create
+            .iter()
+            .map(|id| {
+                created.get(id)?["result"]["targetId"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        let attach: Vec<(usize, u64)> = targets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let t = t.as_ref()?;
+                self.send_raw(
+                    None,
+                    "Target.attachToTarget",
+                    json!({"targetId": t, "flatten": true}),
+                )
+                .ok()
+                .map(|id| (i, id))
+            })
+            .collect();
+        let ids: Vec<u64> = attach.iter().map(|(_, id)| *id).collect();
+        let attached = self.collect(&ids, hard_deadline);
+        let mut sessions: Vec<Option<String>> = vec![None; urls.len()];
+        for (i, id) in &attach {
+            sessions[*i] = attached
+                .get(id)
+                .and_then(|v| v["result"]["sessionId"].as_str())
+                .map(str::to_owned);
+        }
+        // 2. Deny downloads in these tabs, then navigate them all at once.
+        let mut nav = Vec::new();
+        for (i, session) in sessions.iter().enumerate() {
+            if let Some(s) = session {
+                let _ = self.send_raw(
+                    Some(s),
+                    "Page.setDownloadBehavior",
+                    json!({"behavior": "deny"}),
+                );
+                nav.push((
+                    i,
+                    self.send_raw(Some(s), "Page.navigate", json!({"url": urls[i]}))?,
+                ));
+            }
+        }
+        let ids: Vec<u64> = nav.iter().map(|(_, id)| *id).collect();
+        let navigated = self.collect(&ids, deadline);
+        let mut pending: Vec<usize> = Vec::new();
+        for (i, id) in &nav {
+            match navigated.get(id) {
+                Some(v) if v.get("error").is_none() && v["result"].get("errorText").is_none() => {
+                    pending.push(*i)
+                }
+                Some(_) => pages[*i].status = "error".into(),
+                None => pages[*i].status = "timeout".into(),
+            }
+        }
+        // 3. Poll each page until its document is parsed, then read the summary.
+        let mut last: HashMap<usize, Value> = HashMap::new();
+        while !pending.is_empty() && Instant::now() < deadline {
+            let polls: Vec<(usize, u64)> = pending
+                .iter()
+                .filter_map(|i| {
+                    let s = sessions[*i].clone()?;
+                    self.send_raw(
+                        Some(&s),
+                        "Runtime.evaluate",
+                        json!({"expression": EXPLORE_SUMMARY, "returnByValue": true}),
+                    )
+                    .ok()
+                    .map(|id| (*i, id))
+                })
+                .collect();
+            let ids: Vec<u64> = polls.iter().map(|(_, id)| *id).collect();
+            let replies = self.collect(&ids, deadline);
+            for (i, id) in polls {
+                let Some(value) = replies.get(&id) else {
+                    continue;
+                };
+                let v = &value["result"]["result"]["value"];
+                if v.is_object() {
+                    last.insert(i, v.clone());
+                }
+                let rs = v["rs"].as_str().unwrap_or("loading");
+                let url = v["url"].as_str().unwrap_or("about:blank");
+                let has_text = v["text"].as_str().is_some_and(|t| t.len() >= 200);
+                if url != "about:blank" && (rs == "complete" || (rs == "interactive" && has_text)) {
+                    pending.retain(|p| *p != i);
+                    pages[i].status = if v["blocked"] == true {
+                        "blocked"
+                    } else {
+                        "ok"
+                    }
+                    .into();
+                    pages[i].ms = started.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+            if !pending.is_empty() {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        for i in pending {
+            // Timed out: keep what was readable as evidence, but never score it.
+            pages[i].status = "timeout".into();
+        }
+        for (i, v) in last {
+            let text = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+            let list = |k: &str| {
+                v[k].as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let page = &mut pages[i];
+            page.url = text("url");
+            page.title = text("title");
+            page.h1 = list("h1");
+            page.h2 = list("h2");
+            page.meta = text("meta");
+            page.text = text("text");
+        }
+        // 4. Close every background tab we opened, even after timeouts.
+        let close: Vec<u64> = targets
+            .iter()
+            .flatten()
+            .filter_map(|t| {
+                self.send_raw(None, "Target.closeTarget", json!({"targetId": t}))
+                    .ok()
+            })
+            .collect();
+        let closed = self.collect(&close, Instant::now() + Duration::from_millis(1000));
+        self.mark("explore.fetch", started);
+        if closed.len() < close.len() {
+            self.timings.push(StageTiming {
+                stage: format!("explore.close_unconfirmed={}", close.len() - closed.len()),
+                ms: 0.0,
+            });
+        }
+        Ok(pages)
+    }
+
     fn snapshot(&mut self) -> Result<RawSnapshot> {
         let document = self.document()?;
         let result = self.call("Accessibility.getFullAXTree", json!({}))?;
-        let nodes = result["nodes"]
-            .as_array()
-            .context("CDP returned no accessibility nodes")?
-            .iter()
-            .map(|node| {
-                let properties = node["properties"]
-                    .as_array()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|item| {
-                                item["name"]
-                                    .as_str()
-                                    .map(|name| (name.to_owned(), item["value"].clone()))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_else(BTreeMap::new);
-                RawNode {
-                    node_id: node["nodeId"].as_str().unwrap_or_default().into(),
-                    parent_id: node
-                        .get("parentId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    backend_node_id: node.get("backendDOMNodeId").and_then(Value::as_i64),
-                    ignored: node["ignored"].as_bool().unwrap_or(false),
-                    role: Self::scalar(node.get("role")),
-                    name: Self::scalar(node.get("name")),
-                    description: Self::scalar(node.get("description")),
-                    value: Self::scalar(node.get("value")),
-                    properties,
-                }
-            })
-            .collect::<Vec<_>>();
+        let nodes = Self::parse_nodes(&result)?;
         let captured_at_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
         let mut digest = Sha256::new();
         digest.update(serde_json::to_vec(&(&document, &nodes))?);
@@ -426,14 +782,15 @@ impl BrowserBackend for CdpBackend {
         })
     }
 
+    fn take_timings(&mut self) -> Vec<StageTiming> {
+        std::mem::take(&mut self.timings)
+    }
+
     fn execute(&mut self, plan: &ActionPlan) -> Result<ExecutionResult> {
+        let started = Instant::now();
         let current = self.document()?;
-        if current.context_id != plan.document.context_id
-            || current.revision != plan.document.revision
-            || current.url != plan.document.url
-        {
-            bail!("STALE_DOCUMENT: page identity changed after planning")
-        }
+        self.mark("execute.document_check", started);
+        check_document(&current, &plan.document)?;
         let mut status = "executed";
         let mut navigation_dispatched = false;
         let mut result = match plan.operation {
@@ -487,26 +844,51 @@ impl BrowserBackend for CdpBackend {
                 let backend_node_id = target
                     .backend_node_id
                     .context("target is not backed by a DOM node")?;
+                let started = Instant::now();
                 let object = self.resolve_object(backend_node_id)?;
                 let identity = self.call_on(&object, "function(){return {role:this.getAttribute('role')||this.tagName.toLowerCase(),name:this.getAttribute('aria-label')||this.innerText||this.value||'',visible:!!(this.offsetWidth||this.offsetHeight||this.getClientRects().length),enabled:!this.disabled}}", vec![])?;
-                if identity["visible"] != true || identity["enabled"] != true {
-                    bail!("STALE_TARGET: target is hidden or disabled")
-                }
+                self.mark("execute.resolve_and_interactable", started);
+                check_interactable(&identity)?;
                 let observed_name = identity["name"].as_str().unwrap_or_default().trim();
                 if !observed_name.is_empty() && !target.fingerprint.is_empty() {
-                    // Fingerprint comparison happens through a fresh accessibility snapshot below.
-                    let fresh = crate::extraction::extract(&self.snapshot()?);
-                    let Some(element) = fresh
-                        .elements
-                        .iter()
-                        .find(|element| element.backend_node_id == Some(backend_node_id))
-                    else {
-                        bail!("STALE_TARGET: target disappeared")
-                    };
-                    if element.fingerprint != target.fingerprint {
-                        bail!("STALE_TARGET: target identity changed")
+                    let started = Instant::now();
+                    let targeted = (self.freshness != Freshness::Full).then(|| {
+                        self.targeted_check(&current, backend_node_id, &target.fingerprint)
+                    });
+                    self.mark("execute.freshness_targeted", started);
+                    if self.freshness == Freshness::Audit {
+                        let started = Instant::now();
+                        let fresh = crate::extraction::extract(&self.snapshot()?);
+                        let full =
+                            check_target(&fresh.elements, backend_node_id, &target.fingerprint);
+                        self.mark("execute.freshness_full", started);
+                        let accepted = matches!(targeted, Some(Ok(TargetCheck::Same)));
+                        self.timings.push(StageTiming {
+                            stage: format!("audit.targeted_accepted={accepted},full={full:?}"),
+                            ms: 0.0,
+                        });
+                        if accepted && full != TargetCheck::Same {
+                            bail!(
+                                "FRESHNESS_DISAGREE: targeted check accepted a target the full recapture rejected"
+                            )
+                        }
+                        verify_fingerprint(None, || Ok(full))?;
+                    } else {
+                        let started = Instant::now();
+                        let path = verify_fingerprint(targeted, || {
+                            let fresh = crate::extraction::extract(&self.snapshot()?);
+                            Ok(check_target(
+                                &fresh.elements,
+                                backend_node_id,
+                                &target.fingerprint,
+                            ))
+                        })?;
+                        if path == "full" {
+                            self.mark("execute.freshness_full", started);
+                        }
                     }
                 }
+                let started = Instant::now();
                 let value = plan.value.as_deref();
                 let output = match operation {
                     Operation::Click => {
@@ -557,9 +939,11 @@ impl BrowserBackend for CdpBackend {
                     )?,
                     _ => unreachable!(),
                 };
+                self.mark("execute.action", started);
                 Some(output)
             }
         };
+        let started = Instant::now();
         let document = if status == "navigation_indeterminate" {
             plan.document.clone()
         } else {
@@ -574,6 +958,7 @@ impl BrowserBackend for CdpBackend {
                 Err(error) => return Err(error),
             }
         };
+        self.mark("execute.document_after", started);
         Ok(ExecutionResult {
             contract: CONTRACT_VERSION.into(),
             status: status.into(),
@@ -636,7 +1021,12 @@ mod tests {
 
     fn test_backend(endpoint: &str) -> CdpBackend {
         let (socket, _) = connect(endpoint).unwrap();
-        CdpBackend { socket, next_id: 1 }
+        CdpBackend {
+            socket,
+            next_id: 1,
+            freshness: Freshness::default(),
+            timings: Vec::new(),
+        }
     }
 
     #[test]
@@ -662,6 +1052,26 @@ mod tests {
         );
         assert!(ACTION_RESPONSE_TIMEOUT < CDP_COMMAND_RESPONSE_TIMEOUT);
         assert!(NAVIGATION_SETTLE_TIMEOUT < ACCESSIBILITY_SNAPSHOT_TIMEOUT);
+    }
+
+    #[test]
+    fn exploration_collection_restores_socket_timeout() {
+        let (endpoint, server) = navigation_server(false);
+        let mut backend = test_backend(&endpoint);
+        let id = backend
+            .send_raw(None, "Runtime.evaluate", json!({}))
+            .unwrap();
+        assert!(
+            backend
+                .collect(&[id], Instant::now() + Duration::from_millis(50))
+                .is_empty()
+        );
+        let MaybeTlsStream::Plain(stream) = backend.socket.get_ref() else {
+            panic!("test requires a plain socket");
+        };
+        assert_eq!(stream.read_timeout().unwrap(), None);
+        backend.call("Runtime.evaluate", json!({})).unwrap();
+        server.join().unwrap();
     }
 
     #[test]
@@ -717,5 +1127,180 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, NavigationCall::Indeterminate);
         server.join().unwrap();
+    }
+
+    fn doc(url: &str, context: &str, revision: &str) -> DocumentIdentity {
+        DocumentIdentity {
+            url: url.into(),
+            title: "t".into(),
+            context_id: context.into(),
+            revision: revision.into(),
+        }
+    }
+
+    fn element(backend: i64, fingerprint: &str) -> crate::contracts::Element {
+        crate::contracts::Element {
+            id: "e1".into(),
+            backend_node_id: Some(backend),
+            role: "link".into(),
+            name: "x".into(),
+            description: String::new(),
+            value: String::new(),
+            context: vec![],
+            states: Default::default(),
+            attributes: Default::default(),
+            fingerprint: fingerprint.into(),
+            url: None,
+        }
+    }
+
+    #[test]
+    fn stale_document_on_any_identity_change() {
+        let planned = doc("https://a.test/", "f", "l");
+        assert!(check_document(&doc("https://a.test/", "f", "l"), &planned).is_ok());
+        for current in [
+            doc("https://a.test/x", "f", "l"),
+            doc("https://a.test/", "g", "l"),
+            doc("https://a.test/", "f", "m"),
+        ] {
+            let error = check_document(&current, &planned).unwrap_err().to_string();
+            assert!(error.starts_with("STALE_DOCUMENT"), "{error}");
+        }
+    }
+
+    #[test]
+    fn stale_target_when_hidden_or_disabled() {
+        assert!(check_interactable(&json!({"visible": true, "enabled": true})).is_ok());
+        for identity in [
+            json!({"visible": false, "enabled": true}),
+            json!({"visible": true, "enabled": false}),
+            json!({}),
+        ] {
+            let error = check_interactable(&identity).unwrap_err().to_string();
+            assert!(error.starts_with("STALE_TARGET"), "{error}");
+        }
+    }
+
+    #[test]
+    fn check_target_classifies_same_missing_changed() {
+        let elements = [element(7, "fp")];
+        assert_eq!(check_target(&elements, 7, "fp"), TargetCheck::Same);
+        assert_eq!(check_target(&elements, 8, "fp"), TargetCheck::Missing);
+        assert_eq!(check_target(&elements, 7, "other"), TargetCheck::Changed);
+    }
+
+    #[test]
+    fn targeted_match_accepts_without_full_recapture() {
+        let path = verify_fingerprint(Some(Ok(TargetCheck::Same)), || {
+            panic!("full recapture must not run after a targeted match")
+        })
+        .unwrap();
+        assert_eq!(path, "targeted");
+    }
+
+    #[test]
+    fn any_targeted_doubt_defers_to_full_verdict() {
+        for targeted in [
+            None,
+            Some(Ok(TargetCheck::Changed)),
+            Some(Ok(TargetCheck::Missing)),
+            Some(Err(anyhow::anyhow!("partial tree unavailable"))),
+        ] {
+            let mut ran = false;
+            let path = verify_fingerprint(targeted, || {
+                ran = true;
+                Ok(TargetCheck::Same)
+            })
+            .unwrap();
+            assert!(ran);
+            assert_eq!(path, "full");
+        }
+    }
+
+    #[test]
+    fn full_verdict_is_authoritative_for_stale_target() {
+        let missing =
+            verify_fingerprint(Some(Ok(TargetCheck::Changed)), || Ok(TargetCheck::Missing))
+                .unwrap_err()
+                .to_string();
+        assert_eq!(missing, "STALE_TARGET: target disappeared");
+        let changed =
+            verify_fingerprint(Some(Ok(TargetCheck::Missing)), || Ok(TargetCheck::Changed))
+                .unwrap_err()
+                .to_string();
+        assert_eq!(changed, "STALE_TARGET: target identity changed");
+        let error = verify_fingerprint(None, || Err(anyhow::anyhow!("CDP failed")));
+        assert!(error.is_err());
+    }
+
+    fn ax(id: &str, parent: Option<&str>, role: &str, name: &str) -> RawNode {
+        RawNode {
+            node_id: id.into(),
+            parent_id: parent.map(Into::into),
+            backend_node_id: Some(id.parse().unwrap()),
+            ignored: false,
+            role: role.into(),
+            name: name.into(),
+            description: String::new(),
+            value: String::new(),
+            properties: Default::default(),
+        }
+    }
+
+    fn fingerprint_of(nodes: Vec<RawNode>, backend: i64) -> Option<String> {
+        let raw = RawSnapshot {
+            contract: CONTRACT_VERSION.into(),
+            backend: "t".into(),
+            snapshot_id: String::new(),
+            document: doc("https://a.test/", "f", "l"),
+            captured_at_ms: 0,
+            nodes,
+        };
+        crate::extraction::extract(&raw)
+            .elements
+            .into_iter()
+            .find(|element| element.backend_node_id == Some(backend))
+            .map(|element| element.fingerprint)
+    }
+
+    #[test]
+    fn partial_tree_with_full_ancestry_reproduces_full_fingerprint() {
+        let full = vec![
+            ax("1", None, "RootWebArea", "Page"),
+            ax("2", Some("1"), "navigation", "Main"),
+            ax("3", Some("2"), "link", "Downloads"),
+            ax("4", Some("1"), "contentinfo", ""),
+            ax("5", Some("4"), "link", "Downloads"),
+            ax("6", Some("1"), "button", "Other"),
+        ];
+        let partial = vec![
+            ax("1", None, "RootWebArea", "Page"),
+            ax("2", Some("1"), "navigation", "Main"),
+            ax("3", Some("2"), "link", "Downloads"),
+        ];
+        assert_eq!(fingerprint_of(full, 3), fingerprint_of(partial, 3));
+    }
+
+    #[test]
+    fn partial_tree_missing_an_ancestor_cannot_accept() {
+        let full = vec![
+            ax("1", None, "RootWebArea", "Page"),
+            ax("2", Some("1"), "navigation", "Main"),
+            ax("3", Some("2"), "link", "Downloads"),
+        ];
+        let truncated = vec![ax("3", Some("2"), "link", "Downloads")];
+        let planned = fingerprint_of(full, 3).unwrap();
+        let elements = {
+            let raw = RawSnapshot {
+                contract: CONTRACT_VERSION.into(),
+                backend: "t".into(),
+                snapshot_id: String::new(),
+                document: doc("https://a.test/", "f", "l"),
+                captured_at_ms: 0,
+                nodes: truncated,
+            };
+            crate::extraction::extract(&raw).elements
+        };
+        assert_eq!(check_target(&elements, 3, &planned), TargetCheck::Changed);
     }
 }

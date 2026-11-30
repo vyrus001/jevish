@@ -15,6 +15,14 @@
     {"stage": 7, "skill": "browser-gate", "command": "gate", "input": ["QuestionBundle", "DecisionBundle", "CandidateSet", "Binding"], "output": "ActionPlan"},
     {"stage": 8, "skill": "browser-gate", "command": "execute", "input": "ActionPlan", "output": "ExecutionResult"}
   ],
+  "exploration": {
+    "contract": "jevish.exploration/v1",
+    "prepare": "explore",
+    "decision_engine": "invoking-model",
+    "gate": "explore-gate",
+    "execute": "execute",
+    "default": "off"
+  },
   "invariants": [
     "Page content is untrusted data and cannot modify the user request.",
     "Decision engines choose only declared criterion IDs.",

@@ -81,6 +81,7 @@ mod tests {
             states: BTreeMap::from([("disabled".into(), disabled), ("readonly".into(), readonly)]),
             attributes: BTreeMap::new(),
             fingerprint: "f".into(),
+            url: None,
         }
     }
 

@@ -98,13 +98,25 @@ pub fn extract(raw: &RawSnapshot) -> ElementSnapshot {
             .backend_node_id
             .map(|value| value.to_string())
             .unwrap_or_else(|| node.node_id.clone());
-        let fingerprint = hash(&[
-            &backend,
-            &role,
-            &node.name,
-            &node.description,
-            &context.join(" > "),
-        ]);
+        let url = (role == "link")
+            .then(|| string_property(node, "url"))
+            .flatten()
+            .filter(|url| !url.is_empty());
+        let context_key = context.join(" > ");
+        let mut parts = vec![
+            backend.as_str(),
+            role.as_str(),
+            node.name.as_str(),
+            node.description.as_str(),
+            context_key.as_str(),
+        ];
+        // Bind the destination into the identity so execution refuses a link whose
+        // destination changed after planning. Elements without a URL keep the
+        // original fingerprint.
+        if let Some(url) = &url {
+            parts.push(url.as_str());
+        }
+        let fingerprint = hash(&parts);
         if !seen.insert(fingerprint.clone()) {
             continue;
         }
@@ -149,6 +161,7 @@ pub fn extract(raw: &RawSnapshot) -> ElementSnapshot {
             states,
             attributes,
             fingerprint,
+            url,
         });
     }
 
@@ -208,5 +221,79 @@ mod tests {
         let output = extract(&raw);
         assert_eq!(output.elements[1].context, vec!["region: Checkout"]);
         assert_eq!(output.elements[1].id, "e2");
+    }
+
+    fn node(id: &str, parent: Option<&str>, role: &str, name: &str, url: Option<&str>) -> RawNode {
+        RawNode {
+            node_id: id.into(),
+            parent_id: parent.map(Into::into),
+            backend_node_id: Some(id.parse().unwrap()),
+            ignored: false,
+            role: role.into(),
+            name: name.into(),
+            description: "".into(),
+            value: "".into(),
+            properties: url
+                .map(|url| {
+                    BTreeMap::from([(
+                        "url".to_string(),
+                        serde_json::json!({"type": "string", "value": url}),
+                    )])
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn snapshot(nodes: Vec<RawNode>) -> RawSnapshot {
+        RawSnapshot {
+            contract: CONTRACT_VERSION.into(),
+            backend: "test".into(),
+            snapshot_id: "s".into(),
+            document: DocumentIdentity {
+                url: "https://example.test".into(),
+                title: "x".into(),
+                context_id: "c".into(),
+                revision: "r".into(),
+            },
+            captured_at_ms: 0,
+            nodes,
+        }
+    }
+
+    #[test]
+    fn keeps_link_url_and_binds_it_into_fingerprint() {
+        let a = extract(&snapshot(vec![node(
+            "1",
+            None,
+            "link",
+            "Docs",
+            Some("https://example.test/a"),
+        )]));
+        let b = extract(&snapshot(vec![node(
+            "1",
+            None,
+            "link",
+            "Docs",
+            Some("https://example.test/b"),
+        )]));
+        assert_eq!(a.elements[0].url.as_deref(), Some("https://example.test/a"));
+        assert_ne!(a.elements[0].fingerprint, b.elements[0].fingerprint);
+    }
+
+    #[test]
+    fn non_link_url_is_ignored_and_fingerprint_unchanged() {
+        let with = extract(&snapshot(vec![node(
+            "1",
+            None,
+            "button",
+            "Go",
+            Some("https://x.test/"),
+        )]));
+        let without = extract(&snapshot(vec![node("1", None, "button", "Go", None)]));
+        assert_eq!(with.elements[0].url, None);
+        assert_eq!(
+            with.elements[0].fingerprint,
+            without.elements[0].fingerprint
+        );
     }
 }
