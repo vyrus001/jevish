@@ -23,6 +23,8 @@ flowchart LR
 
 Each owned tab has its own persistent connection. Operations on different tabs can overlap; operations on the same tab serialize. A fresh snapshot and the existing document/target checks still decide whether a plan can execute. There is no global active-tab selector.
 
+Keep one in-flight operation per owner/tab. Same-tab waiters occupy worker slots too: the pool is bounded, but is not a fair per-tab scheduler. Flooding one tab can delay other requests.
+
 ## Start a session
 
 In Chrome 144 or newer, open `chrome://inspect/#remote-debugging`, enable remote debugging and approve Chrome's native connection prompts. Leave your normal Chrome running. The permission may be requested when a tab connection is established; the broker does not bypass it.

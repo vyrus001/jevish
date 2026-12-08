@@ -231,6 +231,20 @@ impl Broker {
         }
     }
 
+    fn operate<T>(
+        &self,
+        tab: &Tab,
+        effect: impl FnOnce(&mut Option<CdpBackend>) -> std::result::Result<T, Failure>,
+    ) -> std::result::Result<T, Failure> {
+        let mut guard = tab.lock().map_err(|_| internal())?;
+        // A request can pass handle-level admission, then wait behind another
+        // operation while stop closes admission. Fence it at the tab lock too.
+        if !self.running.load(Ordering::SeqCst) {
+            return Err(stopping());
+        }
+        effect(&mut guard)
+    }
+
     fn adapter_result(
         &self,
         owner: &str,
@@ -238,57 +252,66 @@ impl Broker {
         request: AdapterRequest,
     ) -> std::result::Result<AdapterResponse, Failure> {
         let tab = self.tab(owner, id)?;
-        let mut guard = tab.lock().map_err(|_| internal())?;
-        let backend = guard.as_mut().ok_or_else(uncertain)?;
-        let result = match request {
-            AdapterRequest::Snapshot => backend.snapshot().map(AdapterResponse::Snapshot),
-            AdapterRequest::Execute { plan } => {
-                if plan.contract != CONTRACT_VERSION {
-                    return Err(Failure::new(
-                        "INVALID_PLAN",
-                        "The action plan contract is not supported.",
-                    ));
+        self.operate(&tab, |guard| {
+            let backend = guard.as_mut().ok_or_else(uncertain)?;
+            let result = match request {
+                AdapterRequest::Snapshot => backend.snapshot().map(AdapterResponse::Snapshot),
+                AdapterRequest::Execute { plan } => {
+                    if plan.contract != CONTRACT_VERSION {
+                        return Err(Failure::new(
+                            "INVALID_PLAN",
+                            "The action plan contract is not supported.",
+                        ));
+                    }
+                    backend.execute(&plan).map(AdapterResponse::Executed)
                 }
-                backend.execute(&plan).map(AdapterResponse::Executed)
-            }
-        };
-        match result {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                // These rejections precede action dispatch. Every other failure
-                // quarantines this exact session rather than replaying a write.
-                let text = error.to_string();
-                let known = ["STALE_DOCUMENT", "STALE_TARGET", "FRESHNESS_DISAGREE"]
-                    .into_iter()
-                    .find(|code| text.starts_with(&format!("{code}:")));
-                if let Some(code) = known {
-                    Err(Failure::new(
-                        code,
-                        "The planned document or target changed; take a new snapshot.",
-                    ))
-                } else {
-                    *guard = None;
-                    Err(uncertain())
+            };
+            match result {
+                Ok(response) => {
+                    // A lost navigation reply is a valid outcome, not permission
+                    // to keep sending actions on an uncertain persistent session.
+                    if matches!(&response, AdapterResponse::Executed(result) if result.status == "navigation_indeterminate") {
+                        *guard = None;
+                    }
+                    Ok(response)
+                }
+                Err(error) => {
+                    // These rejections precede action dispatch. Every other failure
+                    // quarantines this exact session rather than replaying a write.
+                    let text = error.to_string();
+                    let known = ["STALE_DOCUMENT", "STALE_TARGET", "FRESHNESS_DISAGREE"]
+                        .into_iter()
+                        .find(|code| text.starts_with(&format!("{code}:")));
+                    if let Some(code) = known {
+                        Err(Failure::new(
+                            code,
+                            "The planned document or target changed; take a new snapshot.",
+                        ))
+                    } else {
+                        *guard = None;
+                        Err(uncertain())
+                    }
                 }
             }
-        }
+        })
     }
 
     fn close(&self, owner: &str, id: &str) -> std::result::Result<Response, Failure> {
         let tab = self.tab(owner, id)?;
-        let mut guard = tab.lock().map_err(|_| internal())?;
-        let backend = guard.as_mut().ok_or_else(uncertain)?;
-        let closed = backend.close_tab();
-        *guard = None;
-        if closed.is_err() {
-            return Err(uncertain());
-        }
-        self.registry
-            .lock()
-            .map_err(|_| internal())?
-            .slots
-            .remove(id);
-        Ok(Response::Closed)
+        self.operate(&tab, |guard| {
+            let backend = guard.as_mut().ok_or_else(uncertain)?;
+            let closed = backend.close_tab();
+            *guard = None;
+            if closed.is_err() {
+                return Err(uncertain());
+            }
+            self.registry
+                .lock()
+                .map_err(|_| internal())?
+                .slots
+                .remove(id);
+            Ok(Response::Closed)
+        })
     }
 
     fn handle(&self, request: Request) -> Response {
@@ -559,5 +582,96 @@ pub fn adapter(socket: &Path, owner: String, tab_id: String) -> AdapterResponse 
             "No browser result was confirmed; do not retry automatically.",
         )
         .adapter(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn queued_tab_effects_are_fenced_after_stop() {
+        let broker = Arc::new(Broker::new("ws://127.0.0.1:1".into(), 3).unwrap());
+        let tab: Tab = Arc::new(Mutex::new(None));
+        let effects = Arc::new(AtomicUsize::new(0));
+        let held = tab.lock().unwrap();
+        let (entered, passed_outer_check) = mpsc::channel();
+        let worker = broker.clone();
+        let waiting_tab = tab.clone();
+        let writes = effects.clone();
+        let task = thread::spawn(move || {
+            assert!(worker.running.load(Ordering::SeqCst));
+            entered.send(()).unwrap();
+            worker.operate(&waiting_tab, |_| {
+                writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        passed_outer_check
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        broker.running.store(false, Ordering::SeqCst);
+        drop(held);
+        let outcome = task.join().unwrap();
+        assert_eq!(
+            outcome.err().map(|error| error.code),
+            Some("SERVER_STOPPING")
+        );
+        assert_eq!(
+            effects.load(Ordering::SeqCst),
+            0,
+            "a queued effect must not dispatch after stop"
+        );
+
+        let active = Broker::new("ws://127.0.0.1:1".into(), 3).unwrap();
+        assert!(
+            active
+                .operate(&tab, |_| {
+                    effects.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            effects.load(Ordering::SeqCst),
+            1,
+            "pre-stop control must remain usable"
+        );
+    }
+
+    #[test]
+    fn socket_cleanup_preserves_a_replacement_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("active.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let guard = SocketGuard {
+            path: path.clone(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        fs::rename(&path, dir.path().join("original.sock")).unwrap();
+        fs::write(&path, "replacement must survive").unwrap();
+        drop(guard);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "replacement must survive"
+        );
+        drop(listener);
+
+        let own_path = dir.path().join("owned.sock");
+        let listener = UnixListener::bind(&own_path).unwrap();
+        let metadata = fs::symlink_metadata(&own_path).unwrap();
+        drop(SocketGuard {
+            path: own_path.clone(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        });
+        assert!(
+            !own_path.exists(),
+            "unchanged owned socket should be removed"
+        );
+        drop(listener);
     }
 }

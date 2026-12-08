@@ -70,6 +70,7 @@ struct WireState {
     effects: AtomicUsize,
     closes: AtomicUsize,
     reject_create: AtomicBool,
+    close_after_navigation: AtomicBool,
     snapshot_gate: Mutex<Option<Arc<SnapshotGate>>>,
 }
 
@@ -192,6 +193,12 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                     }
                     "Input.dispatchKeyEvent" | "Page.navigate" => {
                         state.effects.fetch_add(1, Ordering::SeqCst);
+                        if method == "Page.navigate"
+                            && state.close_after_navigation.load(Ordering::SeqCst)
+                        {
+                            let _ = socket.close(None);
+                            return;
+                        }
                     }
                     _ => {}
                 }
@@ -573,4 +580,39 @@ fn shared_browser_invalid_metadata_does_not_echo_file_contents() {
     assert!(diagnostic.contains("INVALID_CHROME_METADATA"));
     assert!(!diagnostic.contains("private-test-marker"));
     assert!(!socket.exists());
+}
+
+#[test]
+fn shared_browser_indeterminate_navigation_quarantines_only_its_handle() {
+    let chrome = FakeChrome::new();
+    let broker = Broker::start(&chrome, 2, "keep");
+    let a = broker.create("google");
+    let b = broker.create("microsoft");
+    let first = broker.adapter("google", &a, json!({"kind":"snapshot"}));
+    let plan = json!({"contract":"jevish.browser/v1","snapshot_id":first["data"]["snapshot_id"],"document":first["data"]["document"],"operation":"open","target":null,"value":"https://example.test/","confidence":1.0,"margin":1.0});
+    chrome
+        .state
+        .close_after_navigation
+        .store(true, Ordering::SeqCst);
+    let outcome = broker.adapter("google", &a, json!({"kind":"execute","plan":plan.clone()}));
+    assert_eq!(outcome["kind"], "executed");
+    assert_eq!(outcome["data"]["status"], "navigation_indeterminate");
+    let listed = broker.command("list", "google", None);
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(
+        listed[0]["status"], "uncertain",
+        "an unconfirmed navigation must not leave a ready handle"
+    );
+    let rejected = broker.adapter("google", &a, json!({"kind":"execute","plan":plan}));
+    assert_eq!(rejected["data"]["code"], "TAB_UNCERTAIN");
+    assert_eq!(
+        chrome.state.effects.load(Ordering::SeqCst),
+        1,
+        "uncertain navigation cannot dispatch again"
+    );
+    let other = broker.adapter("microsoft", &b, json!({"kind":"snapshot"}));
+    assert_eq!(
+        other["kind"], "snapshot",
+        "an independent tab must remain usable"
+    );
 }
