@@ -191,7 +191,9 @@ Navigation timing is separate from ordinary CDP command timing. Ordinary command
 
 Text entry uses native input or textarea value setters with bubbled `input` and `change` events, then verifies the value across a bounded post-blur stabilization window. Successful execution reports only verification state, not the field value. A framework rerender that clears or changes the value returns `ACTION_NOT_APPLIED` without including either value in the diagnostic.
 
-Pass a page-level `ws://` or `wss://` endpoint. Browser-level CDP endpoints are not currently resolved into page sessions automatically.
+For direct `snapshot`/`execute`, pass a page-level `ws://` or `wss://` endpoint. These commands do not automatically select a page from a browser-level endpoint.
+
+For a running signed-in Chrome profile, use the [owned-tab broker](docs/shared-chrome.md). It explicitly creates background tabs through the browser endpoint, keeps one scoped connection per tab, and exposes each owner/handle through the existing process-adapter protocol. Capacity, worker concurrency and shutdown policy are bounded and explicit; unrelated Chrome tabs are not enumerated or selected. The broker is available on macOS and Linux and does not call a model service.
 
 ### Process adapters
 

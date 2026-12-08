@@ -37,8 +37,78 @@ enum BackendKind {
     Process,
 }
 
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum BrowserCommand {
+    /// Keep bounded, owner-scoped tabs connected to an existing Chrome browser.
+    Serve {
+        #[arg(
+            long,
+            required_unless_present = "endpoint_file",
+            conflicts_with = "endpoint_file"
+        )]
+        endpoint: Option<String>,
+        /// Read Chrome's DevToolsActivePort without exposing its endpoint in arguments.
+        #[arg(
+            long,
+            required_unless_present = "endpoint",
+            conflicts_with = "endpoint"
+        )]
+        endpoint_file: Option<PathBuf>,
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        max_tabs: usize,
+        #[arg(long, value_enum)]
+        on_exit: jevish::browser::ExitPolicy,
+    },
+    /// Create a background tab in the connected browser profile, owned by this worker.
+    Create {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        owner: String,
+    },
+    /// List only this owner's broker-created handles; never enumerate unrelated Chrome tabs.
+    List {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        owner: String,
+    },
+    /// Serve one process-adapter request on the named owned tab.
+    Adapter {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        tab_id: String,
+    },
+    /// Close only this owner's tab after any operation on it settles.
+    Close {
+        #[arg(long)]
+        socket: PathBuf,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        tab_id: String,
+    },
+    /// Stop admission, settle workers, then apply the server's explicit exit policy.
+    Stop {
+        #[arg(long)]
+        socket: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(unix)]
+    /// Manage persistent owned tabs in an already-running Chrome profile.
+    Browser {
+        #[command(subcommand)]
+        command: BrowserCommand,
+    },
     Snapshot {
         #[arg(long, value_enum, default_value = "cdp")]
         backend: BackendKind,
@@ -503,9 +573,55 @@ fn explore_and_click(
     Err(error)
 }
 
+#[cfg(unix)]
+fn browser_command(command: BrowserCommand) -> Result<()> {
+    use jevish::browser::{self, Request, Response};
+    let (socket, request) = match command {
+        BrowserCommand::Serve {
+            endpoint,
+            endpoint_file,
+            socket,
+            max_tabs,
+            on_exit,
+        } => {
+            let endpoint = match (endpoint, endpoint_file) {
+                (Some(endpoint), None) => endpoint,
+                (None, Some(path)) => browser::chrome_endpoint(&path)?,
+                _ => anyhow::bail!("provide exactly one browser endpoint source"),
+            };
+            return browser::serve(endpoint, &socket, max_tabs, on_exit);
+        }
+        BrowserCommand::Adapter {
+            socket,
+            owner,
+            tab_id,
+        } => {
+            return output(&browser::adapter(&socket, owner, tab_id));
+        }
+        BrowserCommand::Create { socket, owner } => (socket, Request::Create { owner }),
+        BrowserCommand::List { socket, owner } => (socket, Request::List { owner }),
+        BrowserCommand::Close {
+            socket,
+            owner,
+            tab_id,
+        } => (socket, Request::Close { owner, tab_id }),
+        BrowserCommand::Stop { socket } => (socket, Request::Stop {}),
+    };
+    match browser::request(&socket, &request)? {
+        Response::Created { tab_id } => output(&serde_json::json!({"tab_id":tab_id})),
+        Response::Tabs(tabs) => output(&tabs),
+        Response::Closed => output(&serde_json::json!({"closed":true})),
+        Response::Stopping => output(&serde_json::json!({"stopping":true})),
+        Response::Error { code, message } => anyhow::bail!("{code}: {message}"),
+        Response::Adapter(_) => anyhow::bail!("unexpected browser response kind"),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(unix)]
+        Command::Browser { command } => browser_command(command),
         Command::Snapshot {
             backend: kind,
             endpoint,

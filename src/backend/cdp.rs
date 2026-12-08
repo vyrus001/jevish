@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tungstenite::{Message, WebSocket, connect, stream::MaybeTlsStream};
-use url::Url;
+use tungstenite::{Message, WebSocket, client_tls, connect, stream::MaybeTlsStream};
+use url::{Host, Url};
 
 const ACTION_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const CDP_COMMAND_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -167,6 +167,11 @@ pub fn verify_fingerprint(
 pub struct CdpBackend {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
     next_id: u64,
+    pending_scopes: HashMap<u64, Option<String>>,
+    default_session: Option<String>,
+    owned_target_id: Option<String>,
+    session_detached: bool,
+    close_attempted: bool,
     freshness: Freshness,
     timings: Vec<StageTiming>,
 }
@@ -180,19 +185,163 @@ impl CdpBackend {
         }
     }
 
-    pub fn connect(endpoint: &str) -> Result<Self> {
+    fn connect_socket(endpoint: &str) -> Result<Self> {
         let url = Url::parse(endpoint).context("CDP endpoint must be a ws:// or wss:// URL")?;
         let (socket, _) = connect(url.as_str()).context("failed to connect to CDP endpoint")?;
-        let mut backend = Self {
+        Ok(Self::from_socket(socket))
+    }
+
+    fn browser_endpoint(endpoint: &str) -> Result<(Url, SocketAddr)> {
+        let url =
+            Url::parse(endpoint).context("CDP browser endpoint must be a ws:// or wss:// URL")?;
+        if !matches!(url.scheme(), "ws" | "wss") {
+            bail!("CDP browser endpoint must use ws:// or wss://")
+        }
+        let address = match url.host() {
+            Some(Host::Ipv4(address)) if address == Ipv4Addr::LOCALHOST => IpAddr::V4(address),
+            Some(Host::Ipv6(address)) if address == Ipv6Addr::LOCALHOST => IpAddr::V6(address),
+            // Do not resolve DNS: this path must remain loopback-only and bounded.
+            Some(Host::Domain("localhost")) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            _ => bail!("CDP browser endpoint host must be 127.0.0.1, [::1], or localhost"),
+        };
+        let port = url
+            .port_or_known_default()
+            .context("CDP browser endpoint has no port")?;
+        Ok((url, SocketAddr::new(address, port)))
+    }
+
+    fn connect_browser_socket(endpoint: &str) -> Result<Self> {
+        let (url, address) = Self::browser_endpoint(endpoint)?;
+        let stream = TcpStream::connect_timeout(&address, CDP_COMMAND_RESPONSE_TIMEOUT)
+            .context("failed to connect to loopback CDP browser endpoint")?;
+        stream
+            .set_read_timeout(Some(CDP_COMMAND_RESPONSE_TIMEOUT))
+            .context("failed to configure CDP browser handshake read timeout")?;
+        stream
+            .set_write_timeout(Some(CDP_COMMAND_RESPONSE_TIMEOUT))
+            .context("failed to configure CDP browser write timeout")?;
+        let (socket, _) =
+            client_tls(url.as_str(), stream).context("failed to complete CDP browser handshake")?;
+        Ok(Self::from_socket(socket))
+    }
+
+    fn from_socket(socket: WebSocket<MaybeTlsStream<TcpStream>>) -> Self {
+        Self {
             socket,
             next_id: 1,
+            pending_scopes: HashMap::new(),
+            default_session: None,
+            owned_target_id: None,
+            session_detached: false,
+            close_attempted: false,
             freshness: Freshness::default(),
             timings: Vec::new(),
-        };
-        backend.call("Accessibility.enable", json!({}))?;
-        backend.call("Page.enable", json!({}))?;
-        backend.call("Runtime.enable", json!({}))?;
+        }
+    }
+
+    fn initialize(&mut self) -> Result<()> {
+        self.call("Accessibility.enable", json!({}))?;
+        self.call("Page.enable", json!({}))?;
+        self.call("Runtime.enable", json!({}))?;
+        Ok(())
+    }
+
+    pub fn connect(endpoint: &str) -> Result<Self> {
+        let mut backend = Self::connect_socket(endpoint)?;
+        backend.initialize()?;
         Ok(backend)
+    }
+
+    /// Create a background tab on a dedicated browser connection. Only ws:// or
+    /// wss:// endpoints on 127.0.0.1, [::1], or localhost are accepted; localhost
+    /// maps directly to 127.0.0.1 without DNS. Connection, handshake I/O, and socket
+    /// writes use the ordinary CDP command timeout. Dropping this backend leaves
+    /// the tab open; only explicit `close_tab` closes it.
+    pub fn open_tab(browser_endpoint: &str) -> Result<Self> {
+        let mut backend = Self::connect_browser_socket(browser_endpoint)?;
+        let created = backend.call_scoped(
+            None,
+            "Target.createTarget",
+            json!({"url": "about:blank", "background": true}),
+        )?;
+        let target_id = created["targetId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("CDP Target.createTarget returned no target ID; creation is uncertain")?
+            .to_owned();
+        backend.owned_target_id = Some(target_id.clone());
+        let setup = (|| -> Result<()> {
+            let attached = backend.call_scoped(
+                None,
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+            )?;
+            backend.default_session = Some(
+                attached["sessionId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .context("CDP Target.attachToTarget returned no session ID")?
+                    .to_owned(),
+            );
+            backend.initialize()
+        })();
+        if let Err(error) = setup {
+            // Creation is never retried. Cleanup is restricted to the one target
+            // whose identity was confirmed, and does not erase the setup error.
+            return Err(match backend.close_tab() {
+                Ok(()) => error,
+                Err(cleanup) => {
+                    let message = format!("{error}; owned target cleanup unconfirmed: {cleanup:#}");
+                    error.context(message)
+                }
+            });
+        }
+        Ok(backend)
+    }
+
+    /// Attempt one root-scoped close of this backend's explicitly created tab.
+    /// A failed or unconfirmed close is not safe to replay.
+    pub fn close_tab(&mut self) -> Result<()> {
+        let target_id = self
+            .owned_target_id
+            .clone()
+            .context("CDP tab is not owned by this connection")?;
+        if self.close_attempted {
+            bail!("CDP owned target close was already attempted")
+        }
+        self.close_attempted = true;
+        let result = self.call_scoped(None, "Target.closeTarget", json!({"targetId":target_id}))?;
+        if result["success"] != true {
+            bail!("CDP Target.closeTarget did not confirm success")
+        }
+        self.session_detached = true;
+        Ok(())
+    }
+
+    fn ensure_session_active(&self) -> Result<()> {
+        if self.session_detached || self.close_attempted {
+            bail!("CDP_SESSION_DETACHED: owned page session is no longer available")
+        }
+        Ok(())
+    }
+
+    fn observe_detachment(&mut self, value: &Value) {
+        if value["method"] == "Target.detachedFromTarget"
+            && (self.default_session.as_deref().is_some_and(|session| {
+                value.pointer("/params/sessionId").and_then(Value::as_str) == Some(session)
+            }) || self.owned_target_id.as_deref().is_some_and(|target| {
+                value.pointer("/params/targetId").and_then(Value::as_str) == Some(target)
+            }))
+        {
+            self.session_detached = true;
+        }
+    }
+
+    fn response_matches(&self, value: &Value, id: u64) -> bool {
+        value.get("id").and_then(Value::as_u64) == Some(id)
+            && self.pending_scopes.get(&id).is_some_and(|session| {
+                value.get("sessionId").and_then(Value::as_str) == session.as_deref()
+            })
     }
 
     pub fn with_freshness(mut self, freshness: Freshness) -> Self {
@@ -270,20 +419,34 @@ impl CdpBackend {
 
     /// Send one command (optionally on a flattened target session) without waiting.
     fn send_raw(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64> {
+        if method != "Target.closeTarget" {
+            self.ensure_session_active()?;
+        }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = id.checked_add(1).context("CDP request ID exhausted")?;
         let mut message = json!({"id": id, "method": method, "params": params});
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
         self.socket
             .send(Message::Text(message.to_string().into()))?;
+        self.pending_scopes.insert(id, session.map(str::to_owned));
         Ok(id)
     }
 
     /// Collect responses for `ids` until all arrive or `deadline` passes. Missing IDs
     /// are absent from the map; their late responses are skipped by later reads.
-    fn collect(&mut self, ids: &[u64], deadline: Instant) -> HashMap<u64, Value> {
+    fn collect(&mut self, ids: &[u64], deadline: Instant) -> Result<HashMap<u64, Value>> {
+        let result = self.collect_inner(ids, deadline);
+        for id in ids {
+            self.pending_scopes.remove(id);
+        }
+        self.set_read_timeout(None)?;
+        result
+    }
+
+    fn collect_inner(&mut self, ids: &[u64], deadline: Instant) -> Result<HashMap<u64, Value>> {
+        self.ensure_session_active()?;
         let mut out = HashMap::new();
         while out.len() < ids.len() {
             let now = Instant::now();
@@ -306,24 +469,35 @@ impl CdpBackend {
             let Ok(value) = serde_json::from_str::<Value>(&text) else {
                 continue;
             };
+            self.observe_detachment(&value);
+            self.ensure_session_active()?;
             if let Some(id) = value.get("id").and_then(Value::as_u64)
-                && ids.contains(&id)
+                && self.response_matches(&value, id)
             {
-                out.insert(id, value);
+                self.pending_scopes.remove(&id);
+                if ids.contains(&id) {
+                    out.insert(id, value);
+                }
             }
         }
-        let _ = self.set_read_timeout(None);
-        out
+        Ok(out)
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.socket.send(Message::Text(
-            json!({"id": id, "method": method, "params": params})
-                .to_string()
-                .into(),
-        ))?;
+        self.ensure_session_active()?;
+        let session = self.default_session.clone();
+        self.call_scoped(session.as_deref(), method, params)
+    }
+
+    fn call_scoped(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        let id = self.send_raw(session, method, params)?;
+        let result = self.wait_response(id, session, method);
+        self.pending_scopes.remove(&id);
+        self.set_read_timeout(None)?;
+        result
+    }
+
+    fn wait_response(&mut self, id: u64, session: Option<&str>, method: &str) -> Result<Value> {
         let deadline = Instant::now() + Self::response_timeout(method);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -349,7 +523,11 @@ impl CdpBackend {
                 continue;
             };
             let value: Value = serde_json::from_str(&text)?;
-            if value.get("id").and_then(Value::as_u64) != Some(id) {
+            self.observe_detachment(&value);
+            if session.is_some() {
+                self.ensure_session_active()?;
+            }
+            if !self.response_matches(&value, id) {
                 continue;
             }
             if let Some(error) = value.get("error") {
@@ -388,14 +566,21 @@ impl CdpBackend {
         params: Value,
         expected_frame_id: &str,
     ) -> Result<NavigationCall> {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.socket.send(Message::Text(
-            json!({"id": id, "method": method, "params": params})
-                .to_string()
-                .into(),
-        ))?;
+        self.ensure_session_active()?;
+        let session = self.default_session.clone();
+        let id = self.send_raw(session.as_deref(), method, params)?;
+        let result = self.wait_navigation(id, method, expected_frame_id);
+        self.pending_scopes.remove(&id);
+        self.set_read_timeout(None)?;
+        result
+    }
 
+    fn wait_navigation(
+        &mut self,
+        id: u64,
+        method: &str,
+        expected_frame_id: &str,
+    ) -> Result<NavigationCall> {
         let mut response = None;
         let mut navigation_started = false;
         let mut deadline = Instant::now() + ACTION_RESPONSE_TIMEOUT;
@@ -437,6 +622,11 @@ impl CdpBackend {
                 continue;
             };
             let value: Value = serde_json::from_str(&text)?;
+            self.observe_detachment(&value);
+            self.ensure_session_active()?;
+            if value.get("sessionId").and_then(Value::as_str) != self.default_session.as_deref() {
+                continue;
+            }
             if let Some(completed) = Self::navigation_event(&value, expected_frame_id) {
                 navigation_started = true;
                 if completed {
@@ -449,7 +639,7 @@ impl CdpBackend {
                 deadline = Instant::now() + NAVIGATION_SETTLE_TIMEOUT;
                 continue;
             }
-            if value.get("id").and_then(Value::as_u64) != Some(id) {
+            if !self.response_matches(&value, id) {
                 continue;
             }
             if let Some(error) = value.get("error") {
@@ -618,7 +808,7 @@ impl BrowserBackend for CdpBackend {
                 )
             })
             .collect::<Result<_>>()?;
-        let created = self.collect(&create, hard_deadline);
+        let created = self.collect(&create, hard_deadline)?;
         let targets: Vec<Option<String>> = create
             .iter()
             .map(|id| {
@@ -642,7 +832,7 @@ impl BrowserBackend for CdpBackend {
             })
             .collect();
         let ids: Vec<u64> = attach.iter().map(|(_, id)| *id).collect();
-        let attached = self.collect(&ids, hard_deadline);
+        let attached = self.collect(&ids, hard_deadline)?;
         let mut sessions: Vec<Option<String>> = vec![None; urls.len()];
         for (i, id) in &attach {
             sessions[*i] = attached
@@ -666,7 +856,7 @@ impl BrowserBackend for CdpBackend {
             }
         }
         let ids: Vec<u64> = nav.iter().map(|(_, id)| *id).collect();
-        let navigated = self.collect(&ids, deadline);
+        let navigated = self.collect(&ids, deadline)?;
         let mut pending: Vec<usize> = Vec::new();
         for (i, id) in &nav {
             match navigated.get(id) {
@@ -694,7 +884,7 @@ impl BrowserBackend for CdpBackend {
                 })
                 .collect();
             let ids: Vec<u64> = polls.iter().map(|(_, id)| *id).collect();
-            let replies = self.collect(&ids, deadline);
+            let replies = self.collect(&ids, deadline)?;
             for (i, id) in polls {
                 let Some(value) = replies.get(&id) else {
                     continue;
@@ -753,7 +943,7 @@ impl BrowserBackend for CdpBackend {
                     .ok()
             })
             .collect();
-        let closed = self.collect(&close, Instant::now() + Duration::from_millis(1000));
+        let closed = self.collect(&close, Instant::now() + Duration::from_millis(1000))?;
         self.mark("explore.fetch", started);
         if closed.len() < close.len() {
             self.timings.push(StageTiming {
@@ -949,7 +1139,7 @@ impl BrowserBackend for CdpBackend {
         } else {
             match self.document() {
                 Ok(document) => document,
-                Err(_) if navigation_dispatched => {
+                Err(_) if navigation_dispatched && !self.session_detached => {
                     status = "navigation_indeterminate";
                     result =
                         Some(json!({"dispatch": "established", "navigation": "indeterminate"}));
@@ -975,6 +1165,520 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    const BROWSER_TEST_IO_TIMEOUT: Duration = Duration::from_secs(4);
+    type BrowserSocket = WebSocket<TcpStream>;
+
+    fn browser_server(
+        script: impl FnOnce(&mut BrowserSocket) + Send + 'static,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(BROWSER_TEST_IO_TIMEOUT))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(BROWSER_TEST_IO_TIMEOUT))
+                .unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            script(&mut socket);
+        });
+        (format!("ws://{address}"), handle)
+    }
+
+    fn browser_request(socket: &mut BrowserSocket, method: &str, session: Option<&str>) -> Value {
+        let Message::Text(text) = socket.read().unwrap() else {
+            panic!("expected CDP command")
+        };
+        let request: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(request["method"], method);
+        assert_eq!(request.get("sessionId").and_then(Value::as_str), session);
+        request
+    }
+
+    fn browser_send(socket: &mut BrowserSocket, value: Value) {
+        socket
+            .send(Message::Text(value.to_string().into()))
+            .unwrap();
+    }
+
+    fn browser_reply(socket: &mut BrowserSocket, request: &Value, result: Value) {
+        let mut reply = json!({"id": request["id"], "result": result});
+        if let Some(session) = request.get("sessionId") {
+            reply["sessionId"] = session.clone();
+        }
+        browser_send(socket, reply);
+    }
+
+    fn browser_setup(socket: &mut BrowserSocket) {
+        let create = browser_request(socket, "Target.createTarget", None);
+        assert_eq!(
+            create["params"],
+            json!({"url":"about:blank","background":true})
+        );
+        browser_reply(socket, &create, json!({"targetId":"owned-target"}));
+        let attach = browser_request(socket, "Target.attachToTarget", None);
+        assert_eq!(
+            attach["params"],
+            json!({"targetId":"owned-target","flatten":true})
+        );
+        browser_reply(socket, &attach, json!({"sessionId":"owned-session"}));
+        for method in ["Accessibility.enable", "Page.enable", "Runtime.enable"] {
+            let request = browser_request(socket, method, Some("owned-session"));
+            browser_reply(socket, &request, json!({}));
+        }
+    }
+
+    fn browser_document(socket: &mut BrowserSocket) {
+        let request = browser_request(socket, "Page.getFrameTree", Some("owned-session"));
+        browser_reply(
+            socket,
+            &request,
+            json!({"frameTree":{"frame":{
+                "id":"frame","loaderId":"loader","url":"https://a.test/"
+            }}}),
+        );
+        let request = browser_request(socket, "Runtime.evaluate", Some("owned-session"));
+        browser_reply(socket, &request, json!({"result":{"value":"t"}}));
+    }
+
+    #[test]
+    fn browser_open_snapshot_ignores_foreign_response_and_closes_only_owned_target() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            browser_document(socket);
+            let request =
+                browser_request(socket, "Accessibility.getFullAXTree", Some("owned-session"));
+            browser_send(
+                socket,
+                json!({"id":request["id"],"sessionId":"other-session","result":{"nodes":[{"nodeId":"foreign"}]}}),
+            );
+            browser_reply(socket, &request, json!({"nodes":[{"nodeId":"owned"}]}));
+            let close = browser_request(socket, "Target.closeTarget", None);
+            assert_eq!(close["params"], json!({"targetId":"owned-target"}));
+            browser_reply(socket, &close, json!({"success":true}));
+            // Drop and a second close must not dispatch another mutation.
+            assert!(socket.read().is_err());
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let snapshot = backend.snapshot().unwrap();
+        assert_eq!(snapshot.nodes[0].node_id, "owned");
+        backend.close_tab().unwrap();
+        assert!(backend.close_tab().is_err());
+        drop(backend);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_navigation_ignores_foreign_events_and_responses() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            let request = browser_request(socket, "Page.navigate", Some("owned-session"));
+            browser_send(
+                socket,
+                json!({"sessionId":"other-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
+            );
+            browser_send(
+                socket,
+                json!({"id":request["id"],"sessionId":"other-session","result":{}}),
+            );
+            browser_send(
+                socket,
+                json!({"id":request["id"],"sessionId":"owned-session","error":{"message":"own navigation rejected"}}),
+            );
+            let _request = browser_request(socket, "Page.navigate", Some("owned-session"));
+            browser_send(
+                socket,
+                json!({"sessionId":"owned-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
+            );
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let error = backend
+            .call_navigation_aware("Page.navigate", json!({}), "frame")
+            .unwrap_err();
+        assert!(error.to_string().contains("own navigation rejected"));
+        assert_eq!(
+            backend
+                .call_navigation_aware("Page.navigate", json!({}), "frame")
+                .unwrap(),
+            NavigationCall::Completed {
+                value: json!(true),
+                navigated: true
+            }
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_execute_open_scopes_navigation_and_document_checks() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            browser_document(socket);
+            let request = browser_request(socket, "Page.navigate", Some("owned-session"));
+            assert_eq!(request["params"]["url"], "https://b.test/");
+            browser_send(
+                socket,
+                json!({"sessionId":"owned-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
+            );
+            browser_document(socket);
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let plan = ActionPlan {
+            contract: CONTRACT_VERSION.into(),
+            snapshot_id: "snapshot".into(),
+            document: doc("https://a.test/", "frame", "loader"),
+            operation: Operation::Open,
+            target: None,
+            value: Some("https://b.test/".into()),
+            confidence: 1.0,
+            margin: 1.0,
+        };
+        assert_eq!(
+            backend.execute(&plan).unwrap().status,
+            "navigation_completed"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_detached_owned_session_fails_closed_without_replay() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            let request = browser_request(socket, "Runtime.evaluate", Some("owned-session"));
+            browser_send(
+                socket,
+                json!({"method":"Target.detachedFromTarget","params":{"sessionId":"other-session","targetId":"other-target"}}),
+            );
+            browser_reply(socket, &request, json!({"valid":true}));
+            let _request = browser_request(socket, "Page.navigate", Some("owned-session"));
+            browser_send(
+                socket,
+                json!({"method":"Target.detachedFromTarget","params":{"sessionId":"owned-session","targetId":"owned-target"}}),
+            );
+            assert!(socket.read().is_err());
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        assert_eq!(
+            backend.call("Runtime.evaluate", json!({})).unwrap(),
+            json!({"valid":true})
+        );
+        assert!(
+            backend
+                .call_navigation_aware("Page.navigate", json!({}), "frame")
+                .unwrap_err()
+                .to_string()
+                .contains("CDP_SESSION_DETACHED")
+        );
+        assert!(
+            backend
+                .snapshot()
+                .unwrap_err()
+                .to_string()
+                .contains("CDP_SESSION_DETACHED")
+        );
+        drop(backend);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_collect_correlates_explicit_child_sessions_and_root() {
+        let (endpoint, server) = browser_server(|socket| {
+            let request = browser_request(socket, "Runtime.evaluate", Some("child-session"));
+            browser_send(
+                socket,
+                json!({"id":request["id"],"result":{"foreign":true}}),
+            );
+            browser_reply(socket, &request, json!({"child":true}));
+            let request = browser_request(socket, "Target.closeTarget", None);
+            browser_send(
+                socket,
+                json!({"id":request["id"],"sessionId":"child-session","result":{"success":false}}),
+            );
+            browser_reply(socket, &request, json!({"success":true}));
+        });
+        let mut backend = test_backend(&endpoint);
+        let child = backend
+            .send_raw(Some("child-session"), "Runtime.evaluate", json!({}))
+            .unwrap();
+        let replies = backend
+            .collect(&[child], Instant::now() + BROWSER_TEST_IO_TIMEOUT)
+            .unwrap();
+        assert_eq!(replies[&child]["result"], json!({"child":true}));
+        let root = backend
+            .send_raw(
+                None,
+                "Target.closeTarget",
+                json!({"targetId":"child-target"}),
+            )
+            .unwrap();
+        let replies = backend
+            .collect(&[root], Instant::now() + BROWSER_TEST_IO_TIMEOUT)
+            .unwrap();
+        assert_eq!(replies[&root]["result"], json!({"success":true}));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_page_connect_remains_root_and_cannot_close_unowned_tab() {
+        let (endpoint, server) = browser_server(|socket| {
+            for method in [
+                "Accessibility.enable",
+                "Page.enable",
+                "Runtime.enable",
+                "Runtime.evaluate",
+            ] {
+                let request = browser_request(socket, method, None);
+                browser_reply(socket, &request, json!({}));
+            }
+            assert!(socket.read().is_err());
+        });
+        let mut backend = CdpBackend::connect(&endpoint).unwrap();
+        let MaybeTlsStream::Plain(stream) = backend.socket.get_ref() else {
+            panic!("test requires a plain socket");
+        };
+        assert_eq!(stream.write_timeout().unwrap(), None);
+        backend.call("Runtime.evaluate", json!({})).unwrap();
+        assert!(backend.close_tab().is_err());
+        drop(backend);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_setup_failure_closes_only_known_target_once() {
+        let (endpoint, server) = browser_server(|socket| {
+            let create = browser_request(socket, "Target.createTarget", None);
+            browser_reply(socket, &create, json!({"targetId":"owned-target"}));
+            let attach = browser_request(socket, "Target.attachToTarget", None);
+            browser_send(
+                socket,
+                json!({"id":attach["id"],"error":{"message":"attach rejected"}}),
+            );
+            let close = browser_request(socket, "Target.closeTarget", None);
+            assert_eq!(close["params"], json!({"targetId":"owned-target"}));
+            browser_send(
+                socket,
+                json!({"id":close["id"],"error":{"message":"cleanup rejected"}}),
+            );
+            assert!(socket.read().is_err());
+        });
+        let error = CdpBackend::open_tab(&endpoint).err().unwrap();
+        assert!(error.to_string().contains("attach rejected"));
+        assert!(format!("{error:#}").contains("cleanup rejected"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_request_ids_do_not_wrap_or_dispatch_after_exhaustion() {
+        let (endpoint, server) = browser_server(|socket| {
+            let first = browser_request(socket, "Runtime.evaluate", None);
+            let second = browser_request(socket, "Runtime.evaluate", Some("child-session"));
+            assert_eq!(first["id"], u64::MAX - 2);
+            assert_eq!(second["id"], u64::MAX - 1);
+            assert!(socket.read().is_err());
+        });
+        let mut backend = test_backend(&endpoint);
+        backend.next_id = u64::MAX - 2;
+        backend
+            .send_raw(None, "Runtime.evaluate", json!({}))
+            .unwrap();
+        backend
+            .send_raw(Some("child-session"), "Runtime.evaluate", json!({}))
+            .unwrap();
+        for _ in 0..2 {
+            assert!(
+                backend
+                    .send_raw(None, "Runtime.evaluate", json!({}))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("request ID exhausted")
+            );
+        }
+        drop(backend);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_detaching_one_connection_does_not_affect_another_owned_tab() {
+        let (first_endpoint, first_server) = browser_server(|socket| {
+            browser_setup(socket);
+            let _request = browser_request(socket, "Runtime.evaluate", Some("owned-session"));
+            browser_send(
+                socket,
+                json!({"method":"Target.detachedFromTarget","params":{
+                    "sessionId":"owned-session","targetId":"owned-target"
+                }}),
+            );
+            assert!(socket.read().is_err());
+        });
+        let (second_endpoint, second_server) = browser_server(|socket| {
+            browser_setup(socket);
+            let request = browser_request(socket, "Runtime.evaluate", Some("owned-session"));
+            browser_reply(socket, &request, json!({"unaffected":true}));
+            assert!(socket.read().is_err());
+        });
+        let mut first = CdpBackend::open_tab(&first_endpoint).unwrap();
+        let mut second = CdpBackend::open_tab(&second_endpoint).unwrap();
+        assert!(
+            first
+                .call("Runtime.evaluate", json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("CDP_SESSION_DETACHED")
+        );
+        assert_eq!(
+            second.call("Runtime.evaluate", json!({})).unwrap(),
+            json!({"unaffected":true})
+        );
+        drop((first, second));
+        first_server.join().unwrap();
+        second_server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_endpoint_validation_is_loopback_only_without_network() {
+        for (endpoint, address) in [
+            (
+                "ws://127.0.0.1:9222/devtools/browser/test",
+                "127.0.0.1:9222",
+            ),
+            ("wss://[::1]:9222/devtools/browser/test", "[::1]:9222"),
+            ("ws://localhost/devtools/browser/test", "127.0.0.1:80"),
+            ("wss://localhost/devtools/browser/test", "127.0.0.1:443"),
+        ] {
+            let (url, actual) = CdpBackend::browser_endpoint(endpoint).unwrap();
+            assert_eq!(url.as_str(), endpoint);
+            assert_eq!(actual, address.parse::<SocketAddr>().unwrap());
+        }
+        for endpoint in [
+            "ws://192.0.2.1:9222/devtools/browser/test",
+            "ws://[2001:db8::1]:9222/devtools/browser/test",
+            "wss://browser.example/devtools/browser/test",
+            "ws://localhost.example:9222/devtools/browser/test",
+            "ws://127.0.0.2:9222/devtools/browser/test",
+            "ws://0.0.0.0:9222/devtools/browser/test",
+            "http://127.0.0.1:9222/devtools/browser/test",
+            "file:///devtools/browser/test",
+        ] {
+            assert!(
+                CdpBackend::browser_endpoint(endpoint).is_err(),
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_open_retains_bounded_socket_write_timeout() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            assert!(socket.read().is_err());
+        });
+        let backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let MaybeTlsStream::Plain(stream) = backend.socket.get_ref() else {
+            panic!("test requires a plain socket");
+        };
+        assert_eq!(
+            stream.write_timeout().unwrap(),
+            Some(CDP_COMMAND_RESPONSE_TIMEOUT)
+        );
+        drop(backend);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_drop_keeps_owned_target_open() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            assert!(socket.read().is_err());
+        });
+        drop(CdpBackend::open_tab(&endpoint).unwrap());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_creation_without_confirmed_identity_never_guesses_or_retries() {
+        for created in [json!({}), json!({"targetId":""})] {
+            let (endpoint, server) = browser_server(move |socket| {
+                let request = browser_request(socket, "Target.createTarget", None);
+                browser_reply(socket, &request, created);
+                assert!(socket.read().is_err());
+            });
+            let error = CdpBackend::open_tab(&endpoint).err().unwrap();
+            assert!(error.to_string().contains("creation is uncertain"));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn browser_detachment_before_attach_response_prevents_initialization() {
+        let (endpoint, server) = browser_server(|socket| {
+            let request = browser_request(socket, "Target.createTarget", None);
+            browser_reply(socket, &request, json!({"targetId":"owned-target"}));
+            let request = browser_request(socket, "Target.attachToTarget", None);
+            browser_send(
+                socket,
+                json!({"method":"Target.detachedFromTarget","params":{
+                    "sessionId":"owned-session","targetId":"owned-target"
+                }}),
+            );
+            browser_reply(socket, &request, json!({"sessionId":"owned-session"}));
+            let close = browser_request(socket, "Target.closeTarget", None);
+            assert_eq!(close["params"], json!({"targetId":"owned-target"}));
+            browser_reply(socket, &close, json!({"success":true}));
+            assert!(socket.read().is_err());
+        });
+        let error = CdpBackend::open_tab(&endpoint).err().unwrap();
+        assert!(error.to_string().contains("CDP_SESSION_DETACHED"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_detachment_fails_ordinary_and_collection_waits_closed() {
+        for collect in [false, true] {
+            let (endpoint, server) = browser_server(|socket| {
+                browser_setup(socket);
+                let _request = browser_request(socket, "Runtime.evaluate", Some("owned-session"));
+                browser_send(
+                    socket,
+                    json!({"method":"Target.detachedFromTarget","params":{
+                        "sessionId":"owned-session","targetId":"owned-target"
+                    }}),
+                );
+                assert!(socket.read().is_err());
+            });
+            let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+            let error = if collect {
+                let id = backend
+                    .send_raw(Some("owned-session"), "Runtime.evaluate", json!({}))
+                    .unwrap();
+                backend
+                    .collect(&[id], Instant::now() + BROWSER_TEST_IO_TIMEOUT)
+                    .unwrap_err()
+            } else {
+                backend.call("Runtime.evaluate", json!({})).unwrap_err()
+            };
+            assert!(error.to_string().contains("CDP_SESSION_DETACHED"));
+            assert!(backend.call("Runtime.evaluate", json!({})).is_err());
+            drop(backend);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn browser_close_requires_confirmed_success_without_retry() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            let close = browser_request(socket, "Target.closeTarget", None);
+            browser_reply(socket, &close, json!({"success":false}));
+            assert!(socket.read().is_err());
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        assert!(backend.close_tab().is_err());
+        assert!(backend.close_tab().is_err());
+        drop(backend);
+        server.join().unwrap();
+    }
 
     fn navigation_server(close_after_dispatch: bool) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1024,6 +1728,11 @@ mod tests {
         CdpBackend {
             socket,
             next_id: 1,
+            pending_scopes: HashMap::new(),
+            default_session: None,
+            owned_target_id: None,
+            session_detached: false,
+            close_attempted: false,
             freshness: Freshness::default(),
             timings: Vec::new(),
         }
@@ -1064,6 +1773,7 @@ mod tests {
         assert!(
             backend
                 .collect(&[id], Instant::now() + Duration::from_millis(50))
+                .unwrap()
                 .is_empty()
         );
         let MaybeTlsStream::Plain(stream) = backend.socket.get_ref() else {

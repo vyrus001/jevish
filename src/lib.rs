@@ -1,5 +1,7 @@
 pub mod backend;
 pub mod binding;
+#[cfg(unix)]
+pub mod browser;
 pub mod candidates;
 pub mod contracts;
 pub mod decision;
