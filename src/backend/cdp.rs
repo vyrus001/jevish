@@ -255,15 +255,25 @@ impl CdpBackend {
     /// Create a background tab on a dedicated browser connection. Only ws:// or
     /// wss:// endpoints on 127.0.0.1, [::1], or localhost are accepted; localhost
     /// maps directly to 127.0.0.1 without DNS. Connection, handshake I/O, and socket
-    /// writes use the ordinary CDP command timeout. Dropping this backend leaves
-    /// the tab open; only explicit `close_tab` closes it.
-    pub fn open_tab(browser_endpoint: &str) -> Result<Self> {
+    /// writes use the ordinary CDP command timeout. After the handshake,
+    /// `acquire_launch` authorizes creation; its returned guard is held only across
+    /// the create command write, never its response, attachment, or initialization.
+    /// Denied admission sends no mutation. Dropping this backend leaves the tab
+    /// open; only explicit `close_tab` closes it.
+    pub fn open_tab<G>(
+        browser_endpoint: &str,
+        acquire_launch: impl FnOnce() -> Result<G>,
+    ) -> Result<Self> {
         let mut backend = Self::connect_browser_socket(browser_endpoint)?;
-        let created = backend.call_scoped(
-            None,
-            "Target.createTarget",
-            json!({"url": "about:blank", "background": true}),
-        )?;
+        let id = {
+            let _launch = acquire_launch()?;
+            backend.send_raw(
+                None,
+                "Target.createTarget",
+                json!({"url": "about:blank", "background": true}),
+            )?
+        };
+        let created = backend.finish_call(id, None, "Target.createTarget")?;
         let target_id = created["targetId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -491,6 +501,10 @@ impl CdpBackend {
 
     fn call_scoped(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
         let id = self.send_raw(session, method, params)?;
+        self.finish_call(id, session, method)
+    }
+
+    fn finish_call(&mut self, id: u64, session: Option<&str>, method: &str) -> Result<Value> {
         let result = self.wait_response(id, session, method);
         self.pending_scopes.remove(&id);
         self.set_read_timeout(None)?;
@@ -564,15 +578,44 @@ impl CdpBackend {
         &mut self,
         method: &str,
         params: Value,
-        expected_frame_id: &str,
+        expected: &DocumentIdentity,
     ) -> Result<NavigationCall> {
         self.ensure_session_active()?;
         let session = self.default_session.clone();
         let id = self.send_raw(session.as_deref(), method, params)?;
-        let result = self.wait_navigation(id, method, expected_frame_id);
+        let result = self.wait_navigation(id, method, &expected.context_id);
         self.pending_scopes.remove(&id);
         self.set_read_timeout(None)?;
-        result
+        match result? {
+            NavigationCall::Completed {
+                value,
+                navigated: true,
+            } => {
+                // Loading events may predate this command. A matching receipt and
+                // a fresh owned-document transition are both required; events
+                // alone must never hide the command's eventual rejection.
+                match self.frame_document() {
+                    Ok(current)
+                        if !current.context_id.is_empty()
+                            && !current.revision.is_empty()
+                            && !current.url.is_empty()
+                            && !expected.context_id.is_empty()
+                            && !expected.revision.is_empty()
+                            && !expected.url.is_empty() =>
+                    {
+                        Ok(NavigationCall::Completed {
+                            value,
+                            navigated: current.context_id != expected.context_id
+                                || current.revision != expected.revision
+                                || current.url != expected.url,
+                        })
+                    }
+                    Err(error) if self.session_detached => Err(error),
+                    _ => Ok(NavigationCall::Indeterminate),
+                }
+            }
+            outcome => Ok(outcome),
+        }
     }
 
     fn wait_navigation(
@@ -583,19 +626,12 @@ impl CdpBackend {
     ) -> Result<NavigationCall> {
         let mut response = None;
         let mut navigation_started = false;
+        let mut navigation_stopped = false;
         let mut deadline = Instant::now() + ACTION_RESPONSE_TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                self.set_read_timeout(None)?;
-                return Ok(if let Some(value) = response {
-                    NavigationCall::Completed {
-                        value,
-                        navigated: navigation_started,
-                    }
-                } else {
-                    NavigationCall::Indeterminate
-                });
+                break;
             }
             self.set_read_timeout(Some(remaining))?;
             let message = match self.socket.read() {
@@ -603,15 +639,7 @@ impl CdpBackend {
                 Err(tungstenite::Error::Io(error))
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
                 {
-                    self.set_read_timeout(None)?;
-                    return Ok(if let Some(value) = response {
-                        NavigationCall::Completed {
-                            value,
-                            navigated: navigation_started,
-                        }
-                    } else {
-                        NavigationCall::Indeterminate
-                    });
+                    break;
                 }
                 Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                     return Ok(NavigationCall::Indeterminate);
@@ -628,29 +656,46 @@ impl CdpBackend {
                 continue;
             }
             if let Some(completed) = Self::navigation_event(&value, expected_frame_id) {
-                navigation_started = true;
-                if completed {
-                    self.set_read_timeout(None)?;
-                    return Ok(NavigationCall::Completed {
-                        value: response.unwrap_or(Value::Bool(true)),
-                        navigated: true,
-                    });
+                if !navigation_started && response.is_some() {
+                    deadline = Instant::now() + NAVIGATION_SETTLE_TIMEOUT;
                 }
-                deadline = Instant::now() + NAVIGATION_SETTLE_TIMEOUT;
-                continue;
+                navigation_started = true;
+                navigation_stopped = completed;
+            } else if self.response_matches(&value, id) {
+                if let Some(error) = value.get("error") {
+                    bail!("CDP {method} failed: {error}")
+                }
+                let result = value.get("result").cloned().unwrap_or(Value::Null);
+                if let Some(exception) = result.get("exceptionDetails") {
+                    bail!("browser action failed: {exception}")
+                }
+                if method == "Page.navigate"
+                    && let Some(error) = result.get("errorText").filter(|error| !error.is_null())
+                {
+                    bail!("CDP {method} failed: {error}")
+                }
+                response = Some(result);
+                deadline = Instant::now()
+                    + if navigation_started {
+                        NAVIGATION_SETTLE_TIMEOUT
+                    } else {
+                        NAVIGATION_PROBE_TIMEOUT
+                    };
             }
-            if !self.response_matches(&value, id) {
-                continue;
-            }
-            if let Some(error) = value.get("error") {
-                self.set_read_timeout(None)?;
-                bail!("CDP {method} failed: {error}")
-            }
-            response = Some(value.get("result").cloned().unwrap_or(Value::Null));
-            if !navigation_started {
-                deadline = Instant::now() + NAVIGATION_PROBE_TIMEOUT;
+            if navigation_stopped && let Some(value) = response.take() {
+                return Ok(NavigationCall::Completed {
+                    value,
+                    navigated: true,
+                });
             }
         }
+        Ok(match response {
+            Some(value) if !navigation_started => NavigationCall::Completed {
+                value,
+                navigated: false,
+            },
+            _ => NavigationCall::Indeterminate,
+        })
     }
 
     fn scalar(value: Option<&Value>) -> String {
@@ -665,7 +710,7 @@ impl CdpBackend {
             .unwrap_or_default()
     }
 
-    fn document(&mut self) -> Result<DocumentIdentity> {
+    fn frame_document(&mut self) -> Result<DocumentIdentity> {
         let tree = self.call("Page.getFrameTree", json!({}))?;
         let frame = &tree["frameTree"]["frame"];
         let url = frame["url"].as_str().unwrap_or_default().to_owned();
@@ -675,19 +720,24 @@ impl CdpBackend {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let title = self.call(
+        Ok(DocumentIdentity {
+            url,
+            title: String::new(),
+            context_id,
+            revision,
+        })
+    }
+
+    fn document(&mut self) -> Result<DocumentIdentity> {
+        let mut document = self.frame_document()?;
+        document.title = self.call(
             "Runtime.evaluate",
             json!({"expression":"document.title","returnByValue":true}),
         )?["result"]["value"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        Ok(DocumentIdentity {
-            url,
-            title,
-            context_id,
-            revision,
-        })
+        Ok(document)
     }
 
     fn resolve_object(&mut self, backend_node_id: i64) -> Result<String> {
@@ -714,12 +764,12 @@ impl CdpBackend {
         &mut self,
         object_id: &str,
         function: &str,
-        expected_frame_id: &str,
+        expected: &DocumentIdentity,
     ) -> Result<NavigationCall> {
         let outcome = self.call_navigation_aware(
             "Runtime.callFunctionOn",
             json!({"objectId": object_id, "functionDeclaration": function, "arguments": [], "returnByValue": true, "awaitPromise": true}),
-            expected_frame_id,
+            expected,
         )?;
         if let NavigationCall::Completed { value, navigated } = outcome {
             if let Some(exception) = value.get("exceptionDetails") {
@@ -989,7 +1039,7 @@ impl BrowserBackend for CdpBackend {
                 match self.call_navigation_aware(
                     "Page.navigate",
                     json!({"url": plan.value.as_deref().context("open requires URL")?}),
-                    &plan.document.context_id,
+                    &plan.document,
                 )? {
                     NavigationCall::Completed { navigated, .. } => {
                         if navigated {
@@ -1086,7 +1136,7 @@ impl BrowserBackend for CdpBackend {
                         match self.call_on_navigation_aware(
                             &object,
                             "function(){this.click();return true}",
-                            &plan.document.context_id,
+                            &plan.document,
                         )? {
                             NavigationCall::Completed { value, navigated } => {
                                 if navigated {
@@ -1219,6 +1269,10 @@ mod tests {
             json!({"url":"about:blank","background":true})
         );
         browser_reply(socket, &create, json!({"targetId":"owned-target"}));
+        browser_attach_and_initialize(socket);
+    }
+
+    fn browser_attach_and_initialize(socket: &mut BrowserSocket) {
         let attach = browser_request(socket, "Target.attachToTarget", None);
         assert_eq!(
             attach["params"],
@@ -1231,15 +1285,19 @@ mod tests {
         }
     }
 
-    fn browser_document(socket: &mut BrowserSocket) {
+    fn browser_frame_document(socket: &mut BrowserSocket, document: &DocumentIdentity) {
         let request = browser_request(socket, "Page.getFrameTree", Some("owned-session"));
         browser_reply(
             socket,
             &request,
             json!({"frameTree":{"frame":{
-                "id":"frame","loaderId":"loader","url":"https://a.test/"
+                "id":document.context_id,"loaderId":document.revision,"url":document.url
             }}}),
         );
+    }
+
+    fn browser_document(socket: &mut BrowserSocket) {
+        browser_frame_document(socket, &doc("https://a.test/", "frame", "loader"));
         let request = browser_request(socket, "Runtime.evaluate", Some("owned-session"));
         browser_reply(socket, &request, json!({"result":{"value":"t"}}));
     }
@@ -1262,11 +1320,216 @@ mod tests {
             // Drop and a second close must not dispatch another mutation.
             assert!(socket.read().is_err());
         });
-        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
         let snapshot = backend.snapshot().unwrap();
         assert_eq!(snapshot.nodes[0].node_id, "owned");
         backend.close_tab().unwrap();
         assert!(backend.close_tab().is_err());
+        drop(backend);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_navigation_stale_stop_cannot_hide_matching_error() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            let request = browser_request(socket, "Page.navigate", Some("owned-session"));
+            browser_send(
+                socket,
+                json!({"sessionId":"owned-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
+            );
+            browser_send(
+                socket,
+                json!({"id":request["id"],"sessionId":"owned-session","error":{"message":"current command rejected"}}),
+            );
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
+        let error = backend
+            .call_navigation_aware(
+                "Page.navigate",
+                json!({}),
+                &doc("https://a.test/", "frame", "loader"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("current command rejected"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_navigation_unresolved_stop_is_indeterminate() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            let _request = browser_request(socket, "Page.navigate", Some("owned-session"));
+            browser_send(
+                socket,
+                json!({"sessionId":"owned-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
+            );
+            socket.close(None).unwrap();
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
+        assert_eq!(
+            backend
+                .call_navigation_aware(
+                    "Page.navigate",
+                    json!({}),
+                    &doc("https://a.test/", "frame", "loader")
+                )
+                .unwrap(),
+            NavigationCall::Indeterminate
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_navigation_error_text_is_failure() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            let request = browser_request(socket, "Page.navigate", Some("owned-session"));
+            browser_reply(socket, &request, json!({"errorText":"navigation blocked"}));
+            browser_send(
+                socket,
+                json!({"sessionId":"owned-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
+            );
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
+        let error = backend
+            .call_navigation_aware(
+                "Page.navigate",
+                json!({}),
+                &doc("https://a.test/", "frame", "loader"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("navigation blocked"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_navigation_stale_stop_cannot_hide_runtime_exception() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            let request = browser_request(socket, "Runtime.callFunctionOn", Some("owned-session"));
+            browser_send(
+                socket,
+                json!({"sessionId":"owned-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
+            );
+            browser_reply(
+                socket,
+                &request,
+                json!({"exceptionDetails":{"text":"click rejected"}}),
+            );
+            assert!(socket.read().is_err());
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
+        let error = backend
+            .call_on_navigation_aware(
+                "object",
+                "function(){this.click()}",
+                &doc("https://a.test/", "frame", "loader"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("click rejected"));
+        drop(backend);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_navigation_completion_requires_changed_current_document() {
+        for changed in [false, true] {
+            let (endpoint, server) = browser_server(move |socket| {
+                browser_setup(socket);
+                let request = browser_request(socket, "Page.navigate", Some("owned-session"));
+                browser_send(
+                    socket,
+                    json!({"sessionId":"owned-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
+                );
+                browser_reply(socket, &request, json!({"frameId":"frame"}));
+                let request = browser_request(socket, "Page.getFrameTree", Some("owned-session"));
+                browser_reply(
+                    socket,
+                    &request,
+                    json!({"frameTree":{"frame":{
+                        "id":"frame", "loaderId":if changed {"new-loader"} else {"loader"}, "url":"https://a.test/"
+                    }}}),
+                );
+            });
+            let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
+            assert_eq!(
+                backend
+                    .call_navigation_aware(
+                        "Page.navigate",
+                        json!({}),
+                        &doc("https://a.test/", "frame", "loader")
+                    )
+                    .unwrap(),
+                NavigationCall::Completed {
+                    value: json!({"frameId":"frame"}),
+                    navigated: changed
+                }
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn browser_launch_denial_after_handshake_sends_no_mutation() {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (endpoint, server) = browser_server(move |socket| {
+            ready_tx.send(()).unwrap();
+            assert!(socket.read().is_err());
+        });
+        let error = CdpBackend::open_tab(&endpoint, || -> Result<()> {
+            ready_rx.recv_timeout(BROWSER_TEST_IO_TIMEOUT).unwrap();
+            bail!("launch denied")
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), "launch denied");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_launch_permit_releases_before_create_response() {
+        struct Permit(std::sync::mpsc::Sender<()>);
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+            }
+        }
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (endpoint, server) = browser_server(move |socket| {
+            let request = browser_request(socket, "Target.createTarget", None);
+            // The reply is deliberately withheld until admission has released.
+            release_rx.recv_timeout(BROWSER_TEST_IO_TIMEOUT).unwrap();
+            browser_reply(socket, &request, json!({"targetId":"owned-target"}));
+            browser_attach_and_initialize(socket);
+            assert!(socket.read().is_err());
+        });
+        drop(CdpBackend::open_tab(&endpoint, || Ok(Permit(release_tx))).unwrap());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_navigation_receipt_without_loading_is_not_navigation() {
+        let (endpoint, server) = browser_server(|socket| {
+            browser_setup(socket);
+            let request = browser_request(socket, "Page.navigate", Some("owned-session"));
+            browser_reply(socket, &request, json!({"frameId":"frame"}));
+            assert!(socket.read().is_err());
+        });
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
+        assert_eq!(
+            backend
+                .call_navigation_aware(
+                    "Page.navigate",
+                    json!({}),
+                    &doc("https://a.test/", "frame", "loader")
+                )
+                .unwrap(),
+            NavigationCall::Completed {
+                value: json!({"frameId":"frame"}),
+                navigated: false
+            }
+        );
         drop(backend);
         server.join().unwrap();
     }
@@ -1293,20 +1556,26 @@ mod tests {
                 socket,
                 json!({"sessionId":"owned-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
             );
+            socket.close(None).unwrap();
         });
-        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
         let error = backend
-            .call_navigation_aware("Page.navigate", json!({}), "frame")
+            .call_navigation_aware(
+                "Page.navigate",
+                json!({}),
+                &doc("https://a.test/", "frame", "loader"),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("own navigation rejected"));
         assert_eq!(
             backend
-                .call_navigation_aware("Page.navigate", json!({}), "frame")
+                .call_navigation_aware(
+                    "Page.navigate",
+                    json!({}),
+                    &doc("https://a.test/", "frame", "loader")
+                )
                 .unwrap(),
-            NavigationCall::Completed {
-                value: json!(true),
-                navigated: true
-            }
+            NavigationCall::Indeterminate
         );
         server.join().unwrap();
     }
@@ -1322,9 +1591,18 @@ mod tests {
                 socket,
                 json!({"sessionId":"owned-session","method":"Page.frameStoppedLoading","params":{"frameId":"frame"}}),
             );
-            browser_document(socket);
+            browser_reply(
+                socket,
+                &request,
+                json!({"frameId":"frame","loaderId":"new-loader"}),
+            );
+            let current = doc("https://b.test/", "frame", "new-loader");
+            browser_frame_document(socket, &current);
+            browser_frame_document(socket, &current);
+            let request = browser_request(socket, "Runtime.evaluate", Some("owned-session"));
+            browser_reply(socket, &request, json!({"result":{"value":"t"}}));
         });
-        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
         let plan = ActionPlan {
             contract: CONTRACT_VERSION.into(),
             snapshot_id: "snapshot".into(),
@@ -1359,14 +1637,18 @@ mod tests {
             );
             assert!(socket.read().is_err());
         });
-        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
         assert_eq!(
             backend.call("Runtime.evaluate", json!({})).unwrap(),
             json!({"valid":true})
         );
         assert!(
             backend
-                .call_navigation_aware("Page.navigate", json!({}), "frame")
+                .call_navigation_aware(
+                    "Page.navigate",
+                    json!({}),
+                    &doc("https://a.test/", "frame", "loader")
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("CDP_SESSION_DETACHED")
@@ -1463,7 +1745,7 @@ mod tests {
             );
             assert!(socket.read().is_err());
         });
-        let error = CdpBackend::open_tab(&endpoint).err().unwrap();
+        let error = CdpBackend::open_tab(&endpoint, || Ok(())).err().unwrap();
         assert!(error.to_string().contains("attach rejected"));
         assert!(format!("{error:#}").contains("cleanup rejected"));
         server.join().unwrap();
@@ -1518,8 +1800,8 @@ mod tests {
             browser_reply(socket, &request, json!({"unaffected":true}));
             assert!(socket.read().is_err());
         });
-        let mut first = CdpBackend::open_tab(&first_endpoint).unwrap();
-        let mut second = CdpBackend::open_tab(&second_endpoint).unwrap();
+        let mut first = CdpBackend::open_tab(&first_endpoint, || Ok(())).unwrap();
+        let mut second = CdpBackend::open_tab(&second_endpoint, || Ok(())).unwrap();
         assert!(
             first
                 .call("Runtime.evaluate", json!({}))
@@ -1574,7 +1856,7 @@ mod tests {
             browser_setup(socket);
             assert!(socket.read().is_err());
         });
-        let backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
         let MaybeTlsStream::Plain(stream) = backend.socket.get_ref() else {
             panic!("test requires a plain socket");
         };
@@ -1592,7 +1874,7 @@ mod tests {
             browser_setup(socket);
             assert!(socket.read().is_err());
         });
-        drop(CdpBackend::open_tab(&endpoint).unwrap());
+        drop(CdpBackend::open_tab(&endpoint, || Ok(())).unwrap());
         server.join().unwrap();
     }
 
@@ -1604,7 +1886,7 @@ mod tests {
                 browser_reply(socket, &request, created);
                 assert!(socket.read().is_err());
             });
-            let error = CdpBackend::open_tab(&endpoint).err().unwrap();
+            let error = CdpBackend::open_tab(&endpoint, || Ok(())).err().unwrap();
             assert!(error.to_string().contains("creation is uncertain"));
             server.join().unwrap();
         }
@@ -1628,7 +1910,7 @@ mod tests {
             browser_reply(socket, &close, json!({"success":true}));
             assert!(socket.read().is_err());
         });
-        let error = CdpBackend::open_tab(&endpoint).err().unwrap();
+        let error = CdpBackend::open_tab(&endpoint, || Ok(())).err().unwrap();
         assert!(error.to_string().contains("CDP_SESSION_DETACHED"));
         server.join().unwrap();
     }
@@ -1647,7 +1929,7 @@ mod tests {
                 );
                 assert!(socket.read().is_err());
             });
-            let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+            let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
             let error = if collect {
                 let id = backend
                     .send_raw(Some("owned-session"), "Runtime.evaluate", json!({}))
@@ -1673,7 +1955,7 @@ mod tests {
             browser_reply(socket, &close, json!({"success":false}));
             assert!(socket.read().is_err());
         });
-        let mut backend = CdpBackend::open_tab(&endpoint).unwrap();
+        let mut backend = CdpBackend::open_tab(&endpoint, || Ok(())).unwrap();
         assert!(backend.close_tab().is_err());
         assert!(backend.close_tab().is_err());
         drop(backend);
@@ -1808,19 +2090,17 @@ mod tests {
     }
 
     #[test]
-    fn navigation_response_loss_does_not_block_follow_up_command() {
+    fn navigation_response_loss_is_indeterminate_before_follow_up_command() {
         let (endpoint, server) = navigation_server(false);
         let mut backend = test_backend(&endpoint);
         let outcome = backend
-            .call_navigation_aware("Runtime.callFunctionOn", json!({}), "frame")
+            .call_navigation_aware(
+                "Runtime.callFunctionOn",
+                json!({}),
+                &doc("https://a.test/", "frame", "loader"),
+            )
             .unwrap();
-        assert_eq!(
-            outcome,
-            NavigationCall::Completed {
-                value: json!(true),
-                navigated: true,
-            }
-        );
+        assert_eq!(outcome, NavigationCall::Indeterminate);
         assert_eq!(
             backend.call("Runtime.evaluate", json!({})).unwrap(),
             json!({"active":true})
@@ -1833,7 +2113,11 @@ mod tests {
         let (endpoint, server) = navigation_server(true);
         let mut backend = test_backend(&endpoint);
         let outcome = backend
-            .call_navigation_aware("Runtime.callFunctionOn", json!({}), "frame")
+            .call_navigation_aware(
+                "Runtime.callFunctionOn",
+                json!({}),
+                &doc("https://a.test/", "frame", "loader"),
+            )
             .unwrap();
         assert_eq!(outcome, NavigationCall::Indeterminate);
         server.join().unwrap();

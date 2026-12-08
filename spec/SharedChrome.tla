@@ -28,13 +28,25 @@ Init == /\ tabs = [h \in Handles |-> Empty]
         /\ mode = "running"
         /\ lastEffect = None /\ lastConsumed = None /\ reused = FALSE
 
-\* Reservation is the admission linearization point, before browser creation.
+\* Reservation admits capacity before handshake or any browser creation send.
 Reserve(o, h) ==
     /\ mode = "running" /\ o \in Owners /\ h \in Handles
     /\ tabs[h].phase = "unused" /\ Cardinality(Occupied) < MaxTabs
     /\ tabs' = [tabs EXCEPT ![h].owner = o, ![h].phase = "reserved"]
     /\ UNCHANGED <<mode, lastEffect, lastConsumed, reused>>
 
+\* Handshake/admission failed before any create send. Release capacity in any
+\* shutdown mode, but retire the handle; Reserve only accepts unused handles.
+CancelBeforeLaunch(h) ==
+    /\ tabs[h].phase = "reserved" /\ tabs[h].writer = None
+    /\ tabs[h].connection = None /\ tabs[h].session = None
+    /\ tabs[h].sent = <<>> /\ ~tabs[h].live /\ tabs[h].queued = None
+    /\ tabs' = [tabs EXCEPT ![h].phase = "closed"]
+    /\ UNCHANGED <<mode, lastEffect, lastConsumed, reused>>
+
+\* Launch abstracts handshake success plus the admission-locked initial send.
+\* Shutdown cannot interleave between its running check and that send settling.
+\* The permit is released before the response wait represented by writer=create.
 Launch(h) ==
     /\ mode = "running" /\ tabs[h].phase = "reserved" /\ Available
     /\ tabs' = [tabs EXCEPT ![h].phase = "creating", ![h].live = TRUE,
@@ -156,7 +168,7 @@ IgnoreEvent(h, c, s) ==
 \* Keep the predicates above as the input-rejection contract without generating
 \* hundreds of identical successors per state.
 Next == \/ \E o \in Owners, h \in Handles : Reserve(o, h)
-        \/ \E h \in Handles : Launch(h) \/ Start(h) \/ Detach(h) \/ ConfirmClosed(h) \/ PolicyClose(h)
+        \/ \E h \in Handles : CancelBeforeLaunch(h) \/ Launch(h) \/ Start(h) \/ Detach(h) \/ ConfirmClosed(h) \/ PolicyClose(h)
         \/ \E o \in Owners, h \in Handles, k \in {"execute", "close"} : Queue(o, h, k)
         \/ \E h \in Handles, b \in BOOLEAN : LoseResponse(h, b)
         \/ \E h \in Handles, c \in Handles \cup {None}, s \in Handles \cup {None}, r \in Kinds :

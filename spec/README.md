@@ -14,7 +14,7 @@ Each connection sends at most three requests: create, execute, and close. These 
 
 ## Modeled transitions
 
-1. `Reserve` assigns an owner and occupies capacity before `Launch` can create a browser. Reserved, pending, failed and uncertain tabs retain capacity. Only confirmed closure releases it.
+1. `Reserve` assigns an owner and occupies capacity before handshake or `Launch` can send create. `CancelBeforeLaunch` releases a reserved slot only with no writer, connection, session, sent requests, queued work or possible live browser. It works before or after shutdown, records no effect, and retires rather than reuses the handle. After any attempted create send, pending, failed and uncertain tabs retain capacity until confirmed closure.
 2. `Queue` checks owner and handle before scheduling an effect. Each tab has one queue slot and one writer slot. The worker bound applies across tabs; separate tabs can run at once. A close queued during execution cannot start until that execution settles.
 3. `Complete` consumes a reply only when connection, session and request ID match the current writer. Creation and `Target.closeTarget` use the root browser connection with no session ID (`None`); only execution uses the attached flattened session. Mismatched replies, stale completions, foreign-owner requests and unknown handles have explicit no-effect predicates. Detach events use the connection/session fence.
 4. `LoseResponse` settles the local worker into a quarantined uncertain state. It never resends create, execute or close. `Detach` fails that handle closed without changing other handles. `ConfirmClosed` is an explicit observation of closure of that exact browser, not a retry.
@@ -37,7 +37,7 @@ The rejection predicates cover quantified owners/handles, connection/session/req
 
 ## Checker result
 
-Everystate 0.4.6 completed exhaustive reachable-state exploration of the corrected root-close model with exit status 0. All nine configured invariants passed. The queue was empty at completion; this was not simulation or a depth cutoff.
+Everystate 0.4.6 completed exhaustive reachable-state exploration of the cancellation-refined model with exit status 0. All nine configured invariants passed. The queue was empty at completion; this was not simulation or a depth cutoff.
 
 Exact command:
 
@@ -48,7 +48,7 @@ npx --yes everystate@0.4.6 -json -workers 2 spec/SharedChrome.tla
 Exact output:
 
 ```json
-{"status":"ok","generated":7092506,"distinct":1286872,"queue":0,"depth":32}
+{"status":"ok","generated":8335792,"distinct":1501584,"queue":0,"depth":32}
 ```
 
 The CLI was checked first with `npx --yes everystate@0.4.6 --help`. No Java, paid model API, browser, or application test suite was used. The checker was run with a 120,000 ms process timeout and finished within that bound.
@@ -56,6 +56,10 @@ The CLI was checked first with `npx --yes everystate@0.4.6 --help`. No Java, pai
 ## Assumptions and limits
 
 The private IPC socket's OS user ownership is an implementation premise. Owner strings prevent accidental cross-client access; they do not authenticate a malicious process running as the same OS user.
+
+`Launch` and `Shutdown` assume a shared admission mutex. The launch permit covers the running-state check through settlement of the initial `Target.createTarget` send, not the response wait. Stop cannot acknowledge while an already-admitted send is unsettled. A handshake completing after stop is rejected as `SERVER_STOPPING` with zero create sends and can use `CancelBeforeLaunch`. Handshake itself is abstracted away: the model's `connection = None` in a reserved slot means no admitted create transport identity, not proof that no physical handshake occurred. If a send was attempted, even a send failure is uncertain and cannot use cancellation. This synchronization is an implementation premise, not a proof of mutex code.
+
+`Complete` models a matched command outcome, including any navigation completion contract. An unsolicited frame event alone cannot complete navigation; DOM loading and navigation-event aggregation are outside the model. `Event` only models identity-fenced detach.
 
 The one-writer field models a correctly held tab mutex. Immutable owner/connection assignments and the attached-session mapping are design rules, not extracted facts about Rust. Browser effects are recorded at send time. A lost reply may leave an unobserved remote effect, so uncertainty retains capacity. The model does not claim exactly-once remote execution, eventual response delivery, eventual closure, or shutdown completion when the browser cannot be reached.
 

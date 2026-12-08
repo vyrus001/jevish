@@ -125,6 +125,7 @@ struct Broker {
     endpoint: String,
     capacity: usize,
     running: AtomicBool,
+    admission: Mutex<()>,
     registry: Mutex<Registry>,
 }
 
@@ -141,6 +142,7 @@ impl Broker {
             endpoint,
             capacity,
             running: AtomicBool::new(true),
+            admission: Mutex::new(()),
             registry: Mutex::new(Registry {
                 epoch: rand::random(),
                 next_tab: 1,
@@ -149,12 +151,18 @@ impl Broker {
         })
     }
 
-    fn reserve(&self, owner: String) -> std::result::Result<String, Failure> {
-        validate_owner(&owner)?;
-        let mut registry = self.registry.lock().map_err(|_| internal())?;
+    fn admit(&self) -> std::result::Result<std::sync::MutexGuard<'_, ()>, Failure> {
+        let guard = self.admission.lock().map_err(|_| internal())?;
         if !self.running.load(Ordering::SeqCst) {
             return Err(stopping());
         }
+        Ok(guard)
+    }
+
+    fn reserve(&self, owner: String) -> std::result::Result<String, Failure> {
+        validate_owner(&owner)?;
+        let _admission = self.admit()?;
+        let mut registry = self.registry.lock().map_err(|_| internal())?;
         if registry.slots.len() >= self.capacity {
             return Err(Failure::new(
                 "TAB_LIMIT",
@@ -171,12 +179,40 @@ impl Broker {
 
     fn create(&self, owner: String) -> std::result::Result<Response, Failure> {
         let id = self.reserve(owner)?;
-        let tab = CdpBackend::open_tab(&self.endpoint).map_err(|_| {
-            Failure::new(
-                "CREATE_UNCERTAIN",
-                "Creation did not confirm; capacity remains reserved. Do not retry automatically.",
-            )
-        })?;
+        let mut launched = false;
+        let opened = CdpBackend::open_tab(&self.endpoint, || {
+            let permit = self
+                .admit()
+                .map_err(|failure| anyhow::anyhow!("{}: {}", failure.code, failure.message))?;
+            launched = true;
+            Ok(permit)
+        });
+        let tab = match opened {
+            Ok(tab) => tab,
+            Err(_) if !launched => {
+                // A handshake/admission failure precedes the first create send.
+                // Unlike a lost create reply, this is evidence of no tab effect.
+                self.registry
+                    .lock()
+                    .map_err(|_| internal())?
+                    .slots
+                    .remove(&id);
+                return Err(if self.running.load(Ordering::SeqCst) {
+                    Failure::new(
+                        "CREATE_NOT_STARTED",
+                        "The connection failed before tab creation was dispatched.",
+                    )
+                } else {
+                    stopping()
+                });
+            }
+            Err(_) => {
+                return Err(Failure::new(
+                    "CREATE_UNCERTAIN",
+                    "Creation did not confirm; capacity remains reserved. Do not retry automatically.",
+                ));
+            }
+        };
         let mut registry = self.registry.lock().map_err(|_| internal())?;
         registry.slots.get_mut(&id).ok_or_else(internal)?.tab =
             Some(Arc::new(Mutex::new(Some(tab))));
@@ -238,10 +274,9 @@ impl Broker {
     ) -> std::result::Result<T, Failure> {
         let mut guard = tab.lock().map_err(|_| internal())?;
         // A request can pass handle-level admission, then wait behind another
-        // operation while stop closes admission. Fence it at the tab lock too.
-        if !self.running.load(Ordering::SeqCst) {
-            return Err(stopping());
-        }
+        // operation while stop closes admission. Admit it under the tab lock,
+        // synchronized with stop, then let already-started work settle.
+        drop(self.admit()?);
         effect(&mut guard)
     }
 
@@ -314,6 +349,12 @@ impl Broker {
         })
     }
 
+    fn stop(&self) -> std::result::Result<Response, Failure> {
+        let _admission = self.admit()?;
+        self.running.store(false, Ordering::SeqCst);
+        Ok(Response::Stopping)
+    }
+
     fn handle(&self, request: Request) -> Response {
         if !self.running.load(Ordering::SeqCst) {
             return stopping().response();
@@ -327,10 +368,7 @@ impl Broker {
                 request,
             } => Ok(Response::Adapter(self.adapter(&owner, &tab_id, request))),
             Request::Close { owner, tab_id } => self.close(&owner, &tab_id),
-            Request::Stop {} => {
-                self.running.store(false, Ordering::SeqCst);
-                Ok(Response::Stopping)
-            }
+            Request::Stop {} => self.stop(),
         };
         result.unwrap_or_else(Failure::response)
     }

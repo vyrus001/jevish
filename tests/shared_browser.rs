@@ -72,6 +72,8 @@ struct WireState {
     reject_create: AtomicBool,
     close_after_navigation: AtomicBool,
     snapshot_gate: Mutex<Option<Arc<SnapshotGate>>>,
+    handshake_gate: Mutex<Option<Arc<SnapshotGate>>>,
+    create_reply_gate: Mutex<Option<Arc<SnapshotGate>>>,
 }
 
 struct FakeChrome {
@@ -127,6 +129,15 @@ impl Drop for FakeChrome {
 fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
     stream.set_read_timeout(Some(TEST_IO_TIMEOUT)).unwrap();
     stream.set_write_timeout(Some(TEST_IO_TIMEOUT)).unwrap();
+    let gate = state.handshake_gate.lock().unwrap().clone();
+    if let Some(gate) = gate {
+        gate.entered.send(()).unwrap();
+        gate.release
+            .lock()
+            .unwrap()
+            .recv_timeout(TEST_IO_TIMEOUT)
+            .unwrap();
+    }
     let Ok(mut socket) = tungstenite::accept(stream) else {
         return;
     };
@@ -152,6 +163,11 @@ fn fake_connection(stream: TcpStream, state: Arc<WireState>) {
                 } else {
                     target = format!("target-{number}");
                     response["result"] = json!({"targetId": target});
+                }
+                let gate = state.create_reply_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.entered.send(()).unwrap();
+                    gate.release.lock().unwrap().recv().unwrap();
                 }
             }
             "Target.attachToTarget" => {
@@ -615,4 +631,89 @@ fn shared_browser_indeterminate_navigation_quarantines_only_its_handle() {
         other["kind"], "snapshot",
         "an independent tab must remain usable"
     );
+}
+
+#[test]
+fn shared_browser_stop_fences_creation_waiting_in_the_handshake() {
+    for policy in ["keep", "close"] {
+        let chrome = FakeChrome::new();
+        let broker = Arc::new(Broker::start(&chrome, 2, policy));
+        let (entered, arrival) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *chrome.state.handshake_gate.lock().unwrap() = Some(Arc::new(SnapshotGate {
+            entered,
+            release: Mutex::new(released),
+        }));
+        let worker = broker.clone();
+        let create = thread::spawn(move || worker.command("create", "google", None));
+        arrival.recv_timeout(TEST_IO_TIMEOUT).unwrap();
+        let output = cli(&[
+            "browser",
+            "stop",
+            "--socket",
+            broker.socket.to_str().unwrap(),
+        ]);
+        assert!(output.status.success());
+        release.send(()).unwrap();
+        let created = create.join().unwrap();
+        let mut broker = Arc::try_unwrap(broker).ok().unwrap();
+        let status = broker.child.wait().unwrap();
+        assert_eq!(
+            chrome.state.creates.load(Ordering::SeqCst),
+            0,
+            "a not-yet-launched reservation cannot create after stop"
+        );
+        assert!(!created.status.success());
+        assert!(String::from_utf8_lossy(&created.stderr).contains("SERVER_STOPPING"));
+        assert!(status.success(), "no browser target existed to clean up");
+    }
+}
+
+#[test]
+fn shared_browser_stop_does_not_wait_for_an_already_dispatched_create_reply() {
+    for policy in ["keep", "close"] {
+        let chrome = FakeChrome::new();
+        let broker = Arc::new(Broker::start(&chrome, 2, policy));
+        let (entered, arrival) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *chrome.state.create_reply_gate.lock().unwrap() = Some(Arc::new(SnapshotGate {
+            entered,
+            release: Mutex::new(released),
+        }));
+        let worker = broker.clone();
+        let create = thread::spawn(move || worker.command("create", "google", None));
+        arrival.recv_timeout(TEST_IO_TIMEOUT).unwrap();
+        assert_eq!(chrome.state.creates.load(Ordering::SeqCst), 1);
+        let (acknowledged, acknowledgment) = mpsc::channel();
+        let worker = broker.clone();
+        let stopping = thread::spawn(move || {
+            let output = cli(&[
+                "browser",
+                "stop",
+                "--socket",
+                worker.socket.to_str().unwrap(),
+            ]);
+            acknowledged.send(output.status.success()).unwrap();
+        });
+        let before_reply = acknowledgment.recv_timeout(TEST_IO_TIMEOUT);
+        release.send(()).unwrap();
+        let output = create.join().unwrap();
+        stopping.join().unwrap();
+        let mut broker = Arc::try_unwrap(broker).ok().unwrap();
+        let status = broker.child.wait().unwrap();
+        assert_eq!(
+            before_reply.ok(),
+            Some(true),
+            "admission must not be held across the create response wait"
+        );
+        assert!(
+            output.status.success(),
+            "already-launched creation may settle"
+        );
+        assert!(status.success());
+        assert_eq!(
+            chrome.state.closes.load(Ordering::SeqCst),
+            usize::from(policy == "close")
+        );
+    }
 }

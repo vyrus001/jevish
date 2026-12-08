@@ -87,7 +87,8 @@ Passwords, tokens and other secrets must not enter binding/decision artifacts or
 | --- | --- |
 | Wrong owner or unknown handle | Rejected before browser effects; no active-tab fallback |
 | Concurrent actions on one handle | Serialized on that tab; the next action still needs fresh document/target identity |
-| Pending or uncertain creation | Occupies capacity; no automatic creation replay |
+| Pending creation or a create send with an uncertain outcome | Occupies capacity; no automatic creation replay |
+| Connection/admission failure proven to precede the first create send | Reservation is released; no tab was created by that request |
 | Stale document/target | Rejected without retargeting; capture a new snapshot |
 | Other browser failure or unconfirmed close | Tab is quarantined, capacity retained; no automatic write replay or session reassignment |
 
